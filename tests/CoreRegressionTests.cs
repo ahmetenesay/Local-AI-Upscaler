@@ -1,0 +1,958 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using LocalAIUpscaler;
+using Xunit;
+
+namespace LocalAIUpscaler.Tests;
+
+public class CoreRegressionTests
+{
+    [Fact]
+    public void Simd_SwapRedBlue32_RoundTripExact()
+    {
+        const int count = 131; // SIMD (512/256/128) + skaler kuyruk
+        byte[] src = new byte[count * 4];
+        byte[] mid = new byte[count * 4];
+        byte[] dst = new byte[count * 4];
+
+        for (int i = 0; i < count; i++)
+        {
+            src[i * 4 + 0] = (byte)(i * 3 + 1);   // B
+            src[i * 4 + 1] = (byte)(i * 5 + 2);   // G
+            src[i * 4 + 2] = (byte)(i * 7 + 3);   // R
+            src[i * 4 + 3] = (byte)(255 - (i % 50)); // A
+        }
+
+        unsafe
+        {
+            fixed (byte* pSrc = src)
+            fixed (byte* pMid = mid)
+            fixed (byte* pDst = dst)
+            {
+                SimdPixelKernels.SwapRedBlue32(pSrc, pMid, count);
+                Assert.Equal(src[2], mid[0]);
+                Assert.Equal(src[1], mid[1]);
+                Assert.Equal(src[0], mid[2]);
+                Assert.Equal(src[3], mid[3]);
+
+                SimdPixelKernels.SwapRedBlue32(pMid, pDst, count);
+            }
+        }
+
+        Assert.Equal(src, dst);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void Simd_Bgr24_NchwFp32_RoundTripExact(bool normalizeSigned, bool swapRb)
+    {
+        const int w = 37;
+        const int h = 19;
+        int stride = ((w * 3 + 3) / 4) * 4;
+        byte[] src = new byte[stride * h];
+        float[] nchw = new float[w * h * 3];
+        byte[] dst = new byte[stride * h];
+
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                int off = y * stride + x * 3;
+                src[off + 0] = (byte)((x * 13 + y * 7) & 255);
+                src[off + 1] = (byte)((x * 17 + y * 11) & 255);
+                src[off + 2] = (byte)((x * 23 + y * 3) & 255);
+            }
+        }
+
+        unsafe
+        {
+            fixed (byte* pSrc = src)
+            fixed (float* pNchw = nchw)
+            fixed (byte* pDst = dst)
+            {
+                SimdPixelKernels.Bgr24ToNchwFp32(pSrc, stride, w, h, pNchw, normalizeSigned, swapRb);
+                SimdPixelKernels.NchwFp32ToBgr24(pNchw, w, h, pDst, stride, normalizeSigned, swapRb);
+            }
+        }
+
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w * 3; x++)
+            {
+                Assert.Equal(src[y * stride + x], dst[y * stride + x]);
+            }
+        }
+    }
+
+    [Fact]
+    public void Simd_Bgr24_NchwFp16_RoundTripWithinHalfPrecision()
+    {
+        const int w = 29;
+        const int h = 11;
+        int stride = ((w * 3 + 3) / 4) * 4;
+        byte[] src = new byte[stride * h];
+        ushort[] nchw = new ushort[w * h * 3];
+        byte[] dst = new byte[stride * h];
+
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w * 3; x++)
+                src[y * stride + x] = (byte)((x * 19 + y * 29) & 255);
+        }
+
+        unsafe
+        {
+            fixed (byte* pSrc = src)
+            fixed (ushort* pNchw = nchw)
+            fixed (byte* pDst = dst)
+            {
+                SimdPixelKernels.Bgr24ToNchwFp16(pSrc, stride, w, h, pNchw, false, false);
+                SimdPixelKernels.NchwFp16ToBgr24(pNchw, w, h, pDst, stride, false, false);
+            }
+        }
+
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w * 3; x++)
+            {
+                int diff = Math.Abs(src[y * stride + x] - dst[y * stride + x]);
+                Assert.True(diff <= 1, $"FP16 sapması yüksek: {diff}");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("4xNomos8kSCHAT-L.onnx", 4, 3, true, 16, null)]
+    [InlineData("4xNomos8kDAT.onnx", 4, 3, false, 16, null)]
+    [InlineData("004_grayDN_DFWB_s128w8_SwinIR-M_noise15.onnx", 1, 1, false, 8, null)]
+    [InlineData("006_CAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx", 1, 1, false, 7, null)]
+    [InlineData("2x-GameUpV2_TSCUNet_op17_fp32.onnx", 2, 15, false, 32, null)]
+    [InlineData("safa_v0.5_adaptive.onnx", 2, 6, false, 16, null)]
+    [InlineData("rife_v4.9.onnx", 1, 7, false, 32, null)]
+    [InlineData("rife_v426_x2.onnx", 1, 3, false, 32, null)]
+    [InlineData("rt_ldr.onnx", 1, 3, false, 64, 64)]
+    [InlineData("swinir_realsr_x4.onnx", 4, 3, false, 64, 64)]
+    public void ModelEngine_ResolveSpec_MatchesArchitecture(
+        string fileName,
+        int expectedScale,
+        int expectedChannels,
+        bool expectedFp16,
+        int expectedAlign,
+        int? expectedFixedW)
+    {
+        var spec = ModelEngine.ResolveSpec(fileName);
+        Assert.Equal(expectedScale, spec.ScaleFactor);
+        Assert.Equal(expectedChannels, spec.InputChannels);
+        Assert.Equal(expectedFp16, spec.UseFloat16);
+        Assert.Equal(expectedAlign, spec.TileAlign);
+        Assert.Equal(expectedFixedW, spec.FixedWidth);
+    }
+
+    [Fact]
+    public void AutoTiler_IgnoresSharedRam_OnDiscreteGpu()
+    {
+        var dgpuHugeSharedLowLocal = new DeviceEnumerator.DeviceInfo
+        {
+            DxgiIndex = 0,
+            Name = "Test dGPU",
+            DeviceType = DeviceEnumerator.DeviceType.dGPU,
+            DedicatedVideoMemoryBytes = 12L * 1024 * 1024 * 1024,
+            SharedSystemMemoryBytes = 64L * 1024 * 1024 * 1024 // Shared RAM çok yüksek olsa bile sayılmamalı
+        };
+
+        var schat = ModelEngine.ResolveSpec("4xNomos8kSCHAT-L.onnx");
+        var tightCfg = ModelEngine.GetOptimalTileConfig(dgpuHugeSharedLowLocal, schat, isVideo: false, tileProcessingEnabled: true, availableDedicatedVramMb: 1800);
+        var roomyCfg = ModelEngine.GetOptimalTileConfig(dgpuHugeSharedLowLocal, schat, isVideo: false, tileProcessingEnabled: true, availableDedicatedVramMb: 10500);
+
+        Assert.True(tightCfg.TileSize <= 128, $"Düşük boş VRAM'de sıkı karo bekleniyordu, gelen={tightCfg.TileSize}");
+        Assert.True(roomyCfg.TileSize >= 256);
+    }
+
+    [Fact]
+    public void CpuTopology_ReportsValidPhysicalAndSimdCounts()
+    {
+        var topo = CpuTopologyScheduler.Topology;
+        Assert.True(topo.PhysicalCoreCount >= 1);
+        Assert.True(topo.LogicalCoreCount >= topo.PhysicalCoreCount);
+        Assert.Equal(topo.PhysicalCoreCount, CpuTopologyScheduler.OptimalSimdWorkers);
+        Assert.False(string.IsNullOrWhiteSpace(SimdPixelKernels.ActiveIsaName));
+    }
+
+    [Fact]
+    public void ImageProcessor_SaveWithOptions_SelectsExpectedFormat()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_Tests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            using var bmp24 = new Bitmap(16, 16, PixelFormat.Format24bppRgb);
+            using var bmp32 = new Bitmap(16, 16, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp32))
+                g.Clear(Color.FromArgb(128, 255, 100, 50));
+
+            string pngPath = ImageProcessor.SaveWithOptions(bmp24, Path.Combine(tmpDir, "out_lossless"), losslessCompression: true, lossyCompression: false, quality: 95);
+            string jpgPath = ImageProcessor.SaveWithOptions(bmp24, Path.Combine(tmpDir, "out_lossy_rgb"), losslessCompression: false, lossyCompression: true, quality: 82);
+            string webpPath = ImageProcessor.SaveWithOptions(bmp32, Path.Combine(tmpDir, "out_lossy_alpha"), losslessCompression: false, lossyCompression: true, quality: 85);
+
+            Assert.EndsWith(".png", pngPath);
+            Assert.EndsWith(".jpg", jpgPath);
+            Assert.EndsWith(".webp", webpPath);
+            Assert.True(File.Exists(pngPath));
+            Assert.True(File.Exists(jpgPath));
+            Assert.True(File.Exists(webpPath));
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AllModelsOnDisk_ClassifyAndResolveCleanly()
+    {
+        string modelsDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "src", "main", "models-onnx"));
+        if (!Directory.Exists(modelsDir))
+            return;
+
+        var files = Directory.GetFiles(modelsDir, "*.onnx", SearchOption.TopDirectoryOnly);
+        Assert.True(files.Length >= 50, $"Beklenen model sayısı en az 50, bulunan={files.Length}");
+
+        foreach (var f in files)
+        {
+            var item = ModelCatalog.Classify(f, f);
+            var spec = ModelEngine.ResolveSpec(f);
+            Assert.False(string.IsNullOrWhiteSpace(item.DisplayName));
+            Assert.True(spec.ScaleFactor >= 1);
+            Assert.True(spec.InputChannels >= 1);
+            Assert.True(spec.TileAlign >= 1);
+        }
+    }
+
+    [Fact]
+    public async Task CpuTopologyScheduler_GuiAndEngineWorkpoolsAreIsolatedAndDeadlockFree()
+    {
+        Assert.NotSame(CpuTopologyScheduler.GuiScheduler, CpuTopologyScheduler.EngineScheduler);
+        Assert.Same(CpuTopologyScheduler.EngineScheduler, CpuTopologyScheduler.EngineParallelOptions.TaskScheduler);
+
+        var guiInfo = await CpuTopologyScheduler.RunOnGuiAsync(() =>
+            (IsTp: Thread.CurrentThread.IsThreadPoolThread, Scheduler: TaskScheduler.Current));
+        var engineInfo = await CpuTopologyScheduler.RunOnEngineAsync(() =>
+            (IsTp: Thread.CurrentThread.IsThreadPoolThread, Scheduler: TaskScheduler.Current));
+
+        Assert.False(guiInfo.IsTp);
+        Assert.False(engineInfo.IsTp);
+        Assert.Same(CpuTopologyScheduler.GuiScheduler, guiInfo.Scheduler);
+        Assert.Same(CpuTopologyScheduler.EngineScheduler, engineInfo.Scheduler);
+
+        using var engineEntered = new ManualResetEventSlim(false);
+        using var guiCompleted = new ManualResetEventSlim(false);
+        var engineBusyTask = CpuTopologyScheduler.RunOnEngineAsync(() =>
+        {
+            engineEntered.Set();
+            Assert.True(guiCompleted.Wait(TimeSpan.FromSeconds(5)), "GUI workpool should remain independent while Engine workpool is occupied.");
+
+            long partial = 0;
+            object gate = new();
+            Parallel.For(0, 64, CpuTopologyScheduler.EngineParallelOptions,
+                () => 0L,
+                (i, _, acc) => acc + i,
+                acc => { lock (gate) partial += acc; });
+            return partial;
+        });
+
+        Assert.True(engineEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        var guiTasks = Enumerable.Range(0, 8)
+            .Select(i => CpuTopologyScheduler.RunOnGuiAsync(() => i * 2))
+            .ToArray();
+        int[] guiResults = await Task.WhenAll(guiTasks);
+        guiCompleted.Set();
+
+        long sum = await engineBusyTask;
+        Assert.Equal(2016L, sum);
+        Assert.Equal(new[] { 0, 2, 4, 6, 8, 10, 12, 14 }, guiResults);
+    }
+
+    [Theory]
+    [InlineData("h264", "libx264")]
+    [InlineData("hevc", "libx265")]
+    [InlineData("vp9", "libvpx-vp9")]
+    [InlineData("h264_nvenc", "h264_nvenc")]
+    [InlineData("", "libx264")]
+    public void VideoProcessor_ResolveEncoderName_NormalizesAliases(string input, string expected)
+    {
+        Assert.Equal(expected, VideoProcessor.ResolveEncoderName(input));
+    }
+
+    [Fact]
+    public void VideoProcessor_GetSupportedCodecs_UsesActualEncoderNames()
+    {
+        var codecs = VideoProcessor.GetSupportedCodecs();
+        Assert.DoesNotContain(codecs, c => c.codecName is "h264" or "hevc" or "vp9");
+        Assert.Contains(codecs, c => c.codecName == "libx264");
+        Assert.Contains(codecs, c => c.codecName == "libx265");
+        Assert.Contains(codecs, c => c.codecName == "libvpx-vp9");
+    }
+
+    [Fact]
+    public void Ffmpeg10BitVideoWriter_WritesValid10BitMp4()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_10BitTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string outPath = Path.Combine(tmpDir, "test_10bit.mp4");
+            var settings = VideoProcessor.EncoderSettings.HighQuality with
+            {
+                CodecName = "libx265",
+                PixelFormat = "yuv420p10le",
+                Preset = FFMediaToolkit.Encoding.EncoderPreset.UltraFast,
+                GopSize = 10
+            };
+
+            byte[] rgba = new byte[64 * 64 * 4];
+            for (int i = 0; i < rgba.Length; i += 4)
+            {
+                rgba[i] = 120;
+                rgba[i + 1] = 180;
+                rgba[i + 2] = 240;
+                rgba[i + 3] = 255;
+            }
+
+            using (var writer = new Ffmpeg10BitVideoWriter(outPath, 64, 64, 30, settings))
+            {
+                writer.WriteFrameRgba32(rgba);
+                writer.WriteFrameRgba32(rgba);
+                writer.WriteFrameRgba32(rgba);
+                writer.Finish();
+            }
+
+            Assert.True(File.Exists(outPath));
+            Assert.True(new FileInfo(outPath).Length > 0);
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModelEngine_BuildZeroProbeInputs_MatchesFp16AndMultiInputSpecs()
+    {
+        var fp16Spec = ModelEngine.ResolveSpec("4xNomos8kSCHAT-L.onnx");
+        var fp16Inputs = ModelEngine.BuildZeroProbeInputs(fp16Spec, 128, 128);
+        Assert.Single(fp16Inputs);
+        Assert.Equal(fp16Spec.InputName, fp16Inputs[0].Name);
+
+        var rifeSpec = ModelEngine.ResolveSpec("rife_v426_x2.onnx");
+        var rifeInputs = ModelEngine.BuildZeroProbeInputs(rifeSpec, 64, 64);
+        Assert.NotEmpty(rifeInputs);
+    }
+
+    [Fact]
+    public void Ffmpeg10BitVideoWriter_Rgba64_And_D3d11Decoder_RoundTrip()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_Rgba64_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string outPath = Path.Combine(tmpDir, "test_16to10bit.mp4");
+            var settings = VideoProcessor.EncoderSettings.HighQuality with
+            {
+                CodecName = "libx265",
+                PixelFormat = "yuv420p10le",
+                Preset = FFMediaToolkit.Encoding.EncoderPreset.UltraFast,
+                GopSize = 10
+            };
+
+            ushort[] rgba64 = new ushort[64 * 64 * 4];
+            for (int i = 0; i < rgba64.Length; i += 4)
+            {
+                rgba64[i] = 48000;
+                rgba64[i + 1] = 24000;
+                rgba64[i + 2] = 12000;
+                rgba64[i + 3] = 65535;
+            }
+
+            using (var writer = new Ffmpeg10BitVideoWriter(outPath, 64, 64, 30, settings))
+            {
+                writer.WriteFrameRgba64(rgba64);
+                writer.WriteFrameRgba64(rgba64);
+                writer.WriteFrameRgba64(rgba64);
+                writer.Finish();
+            }
+
+            Assert.True(File.Exists(outPath));
+            Assert.True(new FileInfo(outPath).Length > 0);
+
+            using var decoder = new FfmpegD3d11VideoDecoder(outPath);
+            Assert.Equal(64, decoder.Width);
+            Assert.Equal(64, decoder.Height);
+            Assert.True(decoder.TryReadNextFrame(out var frame));
+            Assert.NotNull(frame);
+            frame!.Dispose();
+            Assert.True(decoder.TrySeekTo(TimeSpan.Zero, out var seekFrame));
+            Assert.NotNull(seekFrame);
+            seekFrame!.Dispose();
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void VideoProcessor_ComputeSceneCutScore_DetectsHardCut()
+    {
+        using var dark = new Bitmap(32, 32, PixelFormat.Format32bppArgb);
+        using var bright = new Bitmap(32, 32, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(dark)) g.Clear(Color.Black);
+        using (var g = Graphics.FromImage(bright)) g.Clear(Color.White);
+
+        Assert.True(VideoProcessor.ComputeSceneCutScore(dark, dark) < 0.01f);
+        Assert.True(VideoProcessor.ComputeSceneCutScore(dark, bright) > 0.95f);
+    }
+
+    [Fact]
+    public void VideoProcessor_CheckpointAndConcatenateSegments_ProducesMergedMp4()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_Cp_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string seg0 = Path.Combine(tmpDir, "out.mp4.part_0.mp4");
+            string seg1 = Path.Combine(tmpDir, "out.mp4.part_1.mp4");
+            string finalPath = Path.Combine(tmpDir, "out.mp4");
+
+            var settings = VideoProcessor.EncoderSettings.HighQuality with
+            {
+                CodecName = "libx265",
+                PixelFormat = "yuv420p10le",
+                Preset = FFMediaToolkit.Encoding.EncoderPreset.UltraFast,
+                GopSize = 10
+            };
+            ushort[] rgba64 = new ushort[64 * 64 * 4];
+            Array.Fill(rgba64, (ushort)32768);
+
+            foreach (var seg in new[] { seg0, seg1 })
+            {
+                using var w = new Ffmpeg10BitVideoWriter(seg, 64, 64, 30, settings);
+                w.WriteFrameRgba64(rgba64);
+                w.WriteFrameRgba64(rgba64);
+                w.Finish();
+            }
+
+            var cp = new VideoProcessor.VideoCheckpoint("in.mp4", finalPath, "model.onnx", 2, 2, 4, new List<string> { seg0 });
+            VideoProcessor.SaveCheckpoint(cp);
+            var loaded = VideoProcessor.TryLoadCheckpoint(finalPath);
+            Assert.NotNull(loaded);
+            Assert.Equal(2, loaded!.CompletedFrames);
+
+            VideoProcessor.ConcatenateMp4Segments(new[] { seg0, seg1 }, finalPath);
+            Assert.True(File.Exists(finalPath));
+            Assert.True(new FileInfo(finalPath).Length > 0);
+            VideoProcessor.DeleteCheckpoint(finalPath, deleteSegments: true);
+            Assert.Null(VideoProcessor.TryLoadCheckpoint(finalPath));
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(PngCompressionMode.Balanced)]
+    [InlineData(PngCompressionMode.Maximum)]
+    public void ParallelPngWriter_RoundTripsPixelExact(PngCompressionMode mode)
+    {
+        string path = Path.Combine(Path.GetTempPath(), "ppng_" + Guid.NewGuid().ToString("N") + ".png");
+        try
+        {
+            using var bmp = new Bitmap(301, 517, PixelFormat.Format24bppRgb);
+            var rnd = new Random(7);
+            for (int y = 0; y < bmp.Height; y++)
+                for (int x = 0; x < bmp.Width; x++)
+                    bmp.SetPixel(x, y, Color.FromArgb(rnd.Next(256), (x * 3) & 255, (y * 5) & 255));
+
+            ParallelPngWriter.Save(bmp, path, mode);
+
+            using var loaded = new Bitmap(path);
+            Assert.Equal(bmp.Width, loaded.Width);
+            Assert.Equal(bmp.Height, loaded.Height);
+            for (int y = 0; y < bmp.Height; y += 7)
+                for (int x = 0; x < bmp.Width; x += 5)
+                    Assert.Equal(bmp.GetPixel(x, y).ToArgb(), loaded.GetPixel(x, y).ToArgb());
+
+            using var img = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgb24>(path);
+            Assert.Equal(301, img.Width);
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void ModelEngine_RawRgba32Input_And_Rgba64Resize_WorkWithoutBitmap()
+    {
+        var spec = ModelEngine.ResolveSpec("4x-UltraSharp-fp32-opset14.onnx");
+        byte[] rgba32 = new byte[16 * 16 * 4];
+        Array.Fill(rgba32, (byte)200);
+        var inputs = ModelEngine.BuildInputTensorsFromRgba32(rgba32, 16, 16, 0, 0, 16, 16, 16, 16, spec);
+        Assert.Single(inputs);
+
+        ushort[] src64 = new ushort[16 * 16 * 4];
+        Array.Fill(src64, (ushort)50000);
+        ushort[] dst64 = new ushort[8 * 8 * 4];
+        ModelEngine.ResizeRgba64Bilinear(src64, 16, 16, dst64, 8, 8);
+        Assert.Equal((ushort)50000, dst64[0]);
+        Assert.Equal((ushort)65535, dst64[3]);
+    }
+
+    [Theory]
+    [InlineData(1024, 256)]
+    [InlineData(960, 480)]
+    public void AudioDsp_StftIstft_RoundTripExact(int fftSize, int hopSize)
+    {
+        int len = 12000;
+        float[] sig = new float[len];
+        for (int i = 0; i < len; i++)
+            sig[i] = 0.5f * MathF.Sin(2f * MathF.PI * 440f * i / 48000f)
+                   + 0.25f * MathF.Cos(2f * MathF.PI * 6000f * i / 48000f);
+
+        var stft = AudioDsp.ComputeStft(sig, fftSize, hopSize, centerPad: true);
+        float[] rec = AudioDsp.ComputeIstft(stft.Real, stft.Imag, stft.NumFrames, fftSize, hopSize, len, centerPad: true);
+
+        Assert.Equal(len, rec.Length);
+        double maxErr = 0.0;
+        for (int i = fftSize; i < len - fftSize; i++)
+        {
+            double err = Math.Abs(sig[i] - rec[i]);
+            if (err > maxErr) maxErr = err;
+        }
+        Assert.True(maxErr < 1e-3, $"STFT/iSTFT yeniden oluşturma hatası yüksek (FFT={fftSize}): {maxErr}");
+    }
+
+    [Fact]
+    public void AudioProcessor_LibSoxr_Resample48kTo96k_28Bit_ProducesValidFlacAndWav()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_AudioSoxr_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            const int srIn = 48000;
+            const int samples = 48000; // 1 saniye stereo
+            float[] left = new float[samples];
+            float[] right = new float[samples];
+            for (int i = 0; i < samples; i++)
+            {
+                left[i] = 0.5f * MathF.Sin(2f * MathF.PI * 1000f * i / srIn);
+                right[i] = 0.5f * MathF.Sin(2f * MathF.PI * 2500f * i / srIn);
+            }
+            float[][] stereo = { left, right };
+
+            string flacPath = Path.Combine(tmpDir, "master_96k.flac");
+            var flacSettings = new AudioProcessingSettings(TargetSampleRate: 96000, BitDepth: 24, OutputFormat: "flac", UseLibSoxr: true, SoxrPrecision: 28.0);
+            AudioProcessor.EncodeAudioFile(flacPath, stereo, srIn, flacSettings);
+
+            Assert.True(File.Exists(flacPath));
+            var flacInfo = AudioProcessor.GetAudioInfo(flacPath);
+            Assert.NotNull(flacInfo);
+            Assert.Equal(96000, flacInfo!.SampleRate);
+            Assert.Equal(2, flacInfo.Channels);
+
+            string wavPath = Path.Combine(tmpDir, "master_96k_28sox.wav");
+            var wavSettings = new AudioProcessingSettings(TargetSampleRate: 96000, BitDepth: 28, OutputFormat: "wav", UseLibSoxr: true, SoxrPrecision: 28.0);
+            AudioProcessor.EncodeAudioFile(wavPath, stereo, srIn, wavSettings);
+
+            var decodedWav = AudioProcessor.DecodeAudioFile(wavPath);
+            Assert.Equal(96000, decodedWav.OriginalSampleRate);
+            Assert.Equal(2, decodedWav.Channels.Length);
+            Assert.True(decodedWav.Channels[0].Length > 90000);
+
+            using var bmp = AudioDsp.RenderSpectrumBitmap(decodedWav.Channels[0], 96000, "Test Spectrum", "96 kHz SoX 28-bit", left, 48000, 640, 360);
+            Assert.Equal(640, bmp.Width);
+            Assert.Equal(360, bmp.Height);
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ModelCatalog_SeparatesAudioAndVisualModels_AndHidesCompanions()
+    {
+        var bwe = ModelCatalog.Classify("ap_bwe_8k_48k.onnx", "ap_bwe_8k_48k.onnx");
+        var moss = ModelCatalog.Classify("mossformer2_sr_48k.onnx", "mossformer2_sr_48k.onnx");
+        var vf = ModelCatalog.Classify("analysis.onnx", "analysis.onnx");
+        var hush = ModelCatalog.Classify("hush-v3.onnx", "hush-v3.onnx");
+        var dat = ModelCatalog.Classify("4xNomos8kDAT.onnx", "4xNomos8kDAT.onnx");
+        var rife = ModelCatalog.Classify("rife_v4.9.onnx", "rife_v4.9.onnx");
+
+        Assert.True(ModelCatalog.IsAudioModel(bwe));
+        Assert.True(ModelCatalog.IsAudioModel(moss));
+        Assert.True(ModelCatalog.IsAudioModel(vf));
+        Assert.True(ModelCatalog.IsAudioModel(hush));
+        Assert.False(ModelCatalog.IsAudioModel(dat));
+        Assert.False(ModelCatalog.IsAudioModel(rife));
+
+        Assert.True(ModelCatalog.IsHiddenCompanionModel("vocoder.onnx"));
+        Assert.True(ModelCatalog.IsHiddenCompanionModel("decoder_1.onnx"));
+        Assert.True(ModelCatalog.IsHiddenCompanionModel("spec_head.onnx"));
+        Assert.True(ModelCatalog.IsHiddenCompanionModel("bigvgan.onnx"));
+        Assert.True(ModelCatalog.IsHiddenCompanionModel("feature_extractor.onnx"));
+        Assert.False(ModelCatalog.IsHiddenCompanionModel("ap_bwe_12k_48k.onnx"));
+    }
+
+    [Fact]
+    public void BatchDirectoryScanner_ExcludesUncheckedFiles_AcrossAllModes()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_BatchTree_" + Guid.NewGuid().ToString("N"));
+        string subA = Path.Combine(root, "SubA");
+        string subB = Path.Combine(root, "SubB");
+        Directory.CreateDirectory(subA);
+        Directory.CreateDirectory(subB);
+
+        try
+        {
+            string img1 = Path.Combine(subA, "a.png");
+            string img2 = Path.Combine(subB, "b.webp");
+            string vid1 = Path.Combine(subA, "clip.mp4");
+            string aud1 = Path.Combine(subA, "track1.mp3");
+            string aud2 = Path.Combine(subB, "track2.flac");
+
+            File.WriteAllBytes(img1, new byte[] { 1 });
+            File.WriteAllBytes(img2, new byte[] { 1 });
+            File.WriteAllBytes(vid1, new byte[] { 1 });
+            File.WriteAllBytes(aud1, new byte[] { 1 });
+            File.WriteAllBytes(aud2, new byte[] { 1 });
+
+            var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { img2, aud1 };
+
+            var imgs = BatchDirectoryScanner.EnumerateSupportedFiles(root, "Image", excluded);
+            Assert.Single(imgs);
+            Assert.Equal(img1, imgs[0]);
+
+            var vids = BatchDirectoryScanner.EnumerateSupportedFiles(root, "Video", excluded);
+            Assert.Single(vids);
+            Assert.Equal(vid1, vids[0]);
+
+            var auds = BatchDirectoryScanner.EnumerateSupportedFiles(root, "Audio", excluded);
+            Assert.Equal(2, auds.Count); // aud2 (.flac) + vid1 (.mp4 video-ses ayıklama)
+            Assert.Contains(aud2, auds);
+            Assert.Contains(vid1, auds);
+            Assert.DoesNotContain(aud1, auds);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void BatchTreeForm_PaintsFilesAndFolders_WithoutDisposingTreeFont()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_TreeUi_" + Guid.NewGuid().ToString("N"));
+        string sub = Path.Combine(root, "Sub");
+        Directory.CreateDirectory(sub);
+        try
+        {
+            File.WriteAllBytes(Path.Combine(sub, "track1.mp3"), new byte[] { 1 });
+            File.WriteAllBytes(Path.Combine(sub, "track2.flac"), new byte[] { 1 });
+            File.WriteAllBytes(Path.Combine(root, "root.wav"), new byte[] { 1 });
+
+            using var form = new BatchTreeForm(root, "Audio");
+            form.ShowInTaskbar = false;
+            form.WindowState = FormWindowState.Minimized;
+            form.Show();
+            Application.DoEvents();
+            form.Refresh();
+            Application.DoEvents();
+            form.Close();
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ImageProcessor_ExplicitFormats_TiffAndTga_SaveAndLoad()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_ImgFmt_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        string prev = ImageProcessor.PreferredOutputFormat;
+        try
+        {
+            using var bmp = new Bitmap(24, 24, PixelFormat.Format24bppRgb);
+            ImageProcessor.PreferredOutputFormat = "tiff";
+            string tiffPath = ImageProcessor.SaveWithOptions(bmp, Path.Combine(tmpDir, "out_tiff"), true, false, 95);
+            Assert.EndsWith(".tiff", tiffPath);
+            Assert.True(File.Exists(tiffPath));
+
+            ImageProcessor.PreferredOutputFormat = "tga";
+            string tgaPath = ImageProcessor.SaveWithOptions(bmp, Path.Combine(tmpDir, "out_tga"), true, false, 95);
+            Assert.EndsWith(".tga", tgaPath);
+            Assert.True(File.Exists(tgaPath));
+        }
+        finally
+        {
+            ImageProcessor.PreferredOutputFormat = prev;
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AudioProcessor_WavPack_Mp3_Aac_EncodeAndInspectCleanly()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_AudFmt_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            float[] mono = new float[24000];
+            for (int i = 0; i < mono.Length; i++)
+                mono[i] = 0.4f * MathF.Sin(2f * MathF.PI * 880f * i / 48000f);
+            float[][] ch = { mono, mono };
+
+            string wvPath = Path.Combine(tmpDir, "out.wv");
+            AudioProcessor.EncodeAudioFile(wvPath, ch, 48000, new AudioProcessingSettings(96000, 28, "wavpack", true, 28.0));
+            Assert.Equal(96000, AudioProcessor.GetAudioInfo(wvPath)?.SampleRate);
+
+            string mp3Path = Path.Combine(tmpDir, "out.mp3");
+            AudioProcessor.EncodeAudioFile(mp3Path, ch, 48000, new AudioProcessingSettings(96000, 24, "mp3", true, 24.0));
+            Assert.Equal(48000, AudioProcessor.GetAudioInfo(mp3Path)?.SampleRate);
+
+            string aacPath = Path.Combine(tmpDir, "out.m4a");
+            AudioProcessor.EncodeAudioFile(aacPath, ch, 48000, new AudioProcessingSettings(96000, 24, "aac", true, 24.0));
+            Assert.True(new FileInfo(aacPath).Length > 0);
+
+            // Meta veri etiketlerinin korunması
+            var tags = new Dictionary<string, string> { ["artist"] = "Halloween Studio", ["title"] = "Spooky Test" };
+            string taggedFlac = Path.Combine(tmpDir, "tagged.flac");
+            AudioProcessor.EncodeAudioFile(taggedFlac, ch, 48000, new AudioProcessingSettings(48000, 24, "flac", false), tags);
+            var decodedTagged = AudioProcessor.DecodeAudioFile(taggedFlac);
+            Assert.NotNull(decodedTagged.MetadataTags);
+            Assert.Equal("Halloween Studio", decodedTagged.MetadataTags!["artist"]);
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AppSettingsStore_ResolveOutputConflict_HandlesSkipAndAutoRename()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_Conflict_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            string baseFile = Path.Combine(tmpDir, "photo_upscaled_4x.png");
+            File.WriteAllBytes(baseFile, new byte[] { 1 });
+
+            // 1. Üzerine yazma açık (skipExisting = false)
+            string ow = AppSettingsStore.ResolveOutputConflict(baseFile, skipExisting: false, autoRename: false, out bool skip1);
+            Assert.False(skip1);
+            Assert.Equal(baseFile, ow);
+
+            // 2. Atla (skipExisting = true, autoRename = false)
+            string skipped = AppSettingsStore.ResolveOutputConflict(baseFile, skipExisting: true, autoRename: false, out bool skip2);
+            Assert.True(skip2);
+            Assert.Equal(baseFile, skipped);
+
+            // 3. Otomatik numaralandır (skipExisting = true, autoRename = true)
+            string ren2 = AppSettingsStore.ResolveOutputConflict(baseFile, skipExisting: true, autoRename: true, out bool skip3);
+            Assert.False(skip3);
+            Assert.EndsWith("_2.png", ren2);
+
+            File.WriteAllBytes(ren2, new byte[] { 1 });
+            string ren3 = AppSettingsStore.ResolveOutputConflict(baseFile, skipExisting: true, autoRename: true, out bool skip4);
+            Assert.False(skip4);
+            Assert.EndsWith("_3.png", ren3);
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void TelemetryStore_TracksCountsAndPersistsCleanly()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_Telemetry_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        string prevPath = TelemetryStore.StoragePath;
+        try
+        {
+            string testJson = Path.Combine(tmpDir, "telemetry.json");
+            TelemetryStore.UseCustomPathForTests(testJson);
+            TelemetryStore.Reset();
+
+            TelemetryStore.RecordImageCompleted("UltraSharp", "DirectML", 4.2, 8);
+            TelemetryStore.RecordVideoCompleted("Nomos", "DirectML", 12.5, 120, isFrameInterpolation: false);
+            TelemetryStore.RecordVideoCompleted("RIFE v4.9", "DirectML", 6.0, 240, isFrameInterpolation: true);
+            TelemetryStore.RecordAudioCompleted("MossFormer2", "CPU", 3.1, 90.0);
+            TelemetryStore.RecordBatchCompleted();
+            TelemetryStore.RecordSkipped(2);
+            TelemetryStore.RecordCancelled();
+            TelemetryStore.RecordFailed();
+
+            // Diskten tekrar yükleme testi
+            TelemetryStore.UseCustomPathForTests(testJson);
+            var snap = TelemetryStore.GetSnapshot();
+            Assert.Equal(1, snap.TotalImagesUpscaled);
+            Assert.Equal(1, snap.TotalVideosUpscaled);
+            Assert.Equal(1, snap.TotalFrameInterpolations);
+            Assert.Equal(1, snap.TotalAudioProcessed);
+            Assert.Equal(1, snap.TotalBatchJobs);
+            Assert.Equal(2, snap.TotalSkippedFiles);
+            Assert.Equal(1, snap.TotalCancelledJobs);
+            Assert.Equal(1, snap.TotalFailedJobs);
+            Assert.Equal(360, snap.TotalVideoFramesProcessed);
+            Assert.Equal(8, snap.TotalTilesProcessed);
+            Assert.Equal(4, snap.TotalCompletedOperations);
+            Assert.Equal(3, snap.BackendUsage["DirectML"]);
+            Assert.Equal(1, snap.BackendUsage["CPU"]);
+            Assert.True(File.Exists(testJson));
+        }
+        finally
+        {
+            TelemetryStore.UseCustomPathForTests(prevPath);
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HalloweenTheme_ExtractIconSize_ReturnsCrispRequestedSize()
+    {
+        using var icon = HalloweenTheme.LoadEmbeddedIcon();
+        Assert.NotNull(icon);
+        using var bmp64 = HalloweenTheme.ExtractIconSize(icon!, 64);
+        Assert.Equal(64, bmp64.Width);
+        Assert.Equal(64, bmp64.Height);
+        using var bmp256 = HalloweenTheme.ExtractIconSize(icon!, 256);
+        Assert.Equal(256, bmp256.Width);
+        Assert.Equal(256, bmp256.Height);
+    }
+
+    [Fact]
+    public async Task CliRunner_HandlesHelpVersionEnvAndUnknownCommand()
+    {
+        Assert.True(CliRunner.ShouldRunCli(new[] { "--help" }));
+        Assert.True(CliRunner.ShouldRunCli(new[] { "image", "-i", "a.png" }));
+        Assert.False(CliRunner.ShouldRunCli(Array.Empty<string>()));
+        Loc.Initialize("tr");
+
+        var origOut = Console.Out;
+        var origErr = Console.Error;
+        using var swOut = new StringWriter();
+        using var swErr = new StringWriter();
+        try
+        {
+            Console.SetOut(swOut);
+            Console.SetError(swErr);
+
+            Assert.Equal(0, await CliRunner.RunAsync(new[] { "--help" }));
+            Assert.Contains("LAIU", swOut.ToString());
+            Assert.Contains("LAIU_MODEL", swOut.ToString());
+
+            Assert.Equal(0, await CliRunner.RunAsync(new[] { "--version" }));
+            Assert.Equal(0, await CliRunner.RunAsync(new[] { "env" }));
+            Assert.Equal(2, await CliRunner.RunAsync(new[] { "nonexistent-cmd" }));
+        }
+        finally
+        {
+            Console.SetOut(origOut);
+            Console.SetError(origErr);
+        }
+    }
+
+    [Fact]
+    public void AppLogger_WritesStructuredRollingLogFile()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "LocalAIUpscaler_Logs_" + Guid.NewGuid().ToString("N"));
+        string prevDir = AppLogger.LogDirectory;
+        bool prevConsole = AppLogger.ConsoleOutputEnabled;
+        try
+        {
+            AppLogger.UseCustomDirectoryForTests(tmpDir);
+            AppLogger.ConsoleOutputEnabled = false;
+            AppLogger.FileLoggingEnabled = true;
+
+            AppLogger.Info("Test event line");
+            AppLogger.Warn("Test warning line");
+            string logPath = AppLogger.CurrentLogFilePath;
+            AppLogger.FlushAndClose();
+
+            Assert.True(File.Exists(logPath));
+            string text = File.ReadAllText(logPath);
+            Assert.Contains("[INFO ] Test event line", text);
+            Assert.Contains("[WARN ] Test warning line", text);
+        }
+        finally
+        {
+            AppLogger.UseCustomDirectoryForTests(prevDir);
+            AppLogger.ConsoleOutputEnabled = prevConsole;
+            if (Directory.Exists(tmpDir))
+                Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SimdMatrix_SmartWidth_And_Kernels_MatchScalarExact()
+    {
+        // Akıllı genişlik seçimi: kısa veride gereksiz 256/512-bit seçilmemeli
+        Assert.Equal(SimdWidth.Scalar, SimdMatrix.SelectOptimalWidth(4, SimdOpKind.FloatArithmetic));
+        Assert.Equal(SimdWidth.Scalar, SimdMatrix.SelectOptimalWidth(10, SimdOpKind.ByteShuffle));
+        Assert.NotEqual(SimdWidth.W512, SimdMatrix.SelectOptimalWidth(128, SimdOpKind.FloatArithmetic));
+        Assert.NotEqual(SimdWidth.W512, SimdMatrix.SelectOptimalWidth(100, SimdOpKind.ByteShuffle));
+
+        // Çoklu boyutlarda (skaler, 128, 256, 512/büyük) skaler referans ile tam eşleşme
+        int[] sizes = { 3, 17, 129, 4099 };
+        var rnd = new Random(42);
+        foreach (int n in sizes)
+        {
+            float[] a = new float[n];
+            float[] b = new float[n];
+            float[] dst = new float[n];
+            float[] scaled = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                a[i] = (float)(rnd.NextDouble() * 2.0 - 1.0);
+                b[i] = (float)(rnd.NextDouble() * 2.0 - 1.0);
+                scaled[i] = a[i];
+            }
+
+            // PeakAbs
+            float expectedPeak = a.Max(x => MathF.Abs(x));
+            Assert.InRange(Math.Abs(SimdMatrix.ComputePeakAbs(a) - expectedPeak), 0f, 1e-5f);
+
+            // DotProduct & RMS
+            double expectedDot = 0.0;
+            for (int i = 0; i < n; i++) expectedDot += a[i] * b[i];
+            Assert.InRange(Math.Abs(SimdMatrix.DotProduct(a, b) - expectedDot), 0.0, 1e-2);
+
+            double expectedSumSq = 0.0;
+            for (int i = 0; i < n; i++) expectedSumSq += a[i] * a[i];
+            float expectedRms = MathF.Sqrt((float)(expectedSumSq / n));
+            Assert.InRange(Math.Abs(SimdMatrix.ComputeRms(a) - expectedRms), 0f, 1e-4f);
+
+            // ScaleAndClamp
+            SimdMatrix.ScaleAndClamp(scaled, 1.5f, -0.8f, 0.8f);
+            for (int i = 0; i < n; i++)
+                Assert.InRange(Math.Abs(scaled[i] - Math.Clamp(a[i] * 1.5f, -0.8f, 0.8f)), 0f, 1e-5f);
+
+            // BlendBuffers
+            SimdMatrix.BlendBuffers(a, b, dst, 0.35f);
+            for (int i = 0; i < n; i++)
+                Assert.InRange(Math.Abs(dst[i] - (a[i] * 0.35f + b[i] * 0.65f)), 0f, 1e-5f);
+        }
+
+        string desc = SimdMatrix.DescribeMatrix();
+        Assert.False(string.IsNullOrWhiteSpace(desc));
+    }
+}

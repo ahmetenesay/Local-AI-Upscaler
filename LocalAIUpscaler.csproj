@@ -1,0 +1,86 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PlatformTarget>x64</PlatformTarget>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>false</IncludeNativeLibrariesForSelfExtract>
+    <NoWarn>$(NoWarn);WFO1000</NoWarn>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tests\**</DefaultItemExcludes>
+    <!-- GC Configuration: Server GC for high-throughput image/tensor processing -->
+    <GarbageCollectionAdaptationMode>Full</GarbageCollectionAdaptationMode>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <ApplicationIcon>localaiupscaler.ico</ApplicationIcon>
+    <Version>1.2.0</Version>
+    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <FileVersion>1.2.0.0</FileVersion>
+    <InformationalVersion>1.2.0</InformationalVersion>
+    <Product>Local AI Upscaler</Product>
+    <Company>Local AI Upscaler</Company>
+    <Description>Local AI Image, Video &amp; Audio Upscaler (DirectML / OpenVINO / CPU)</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
+    <PackageReference Include="SixLabors.ImageSharp" Version="3.1.12" />
+    <PackageReference Include="FFMediaToolkit" Version="4.8.1" />
+    <PackageReference Include="Vortice.DXGI" Version="3.9.0" />
+    <PackageReference Include="System.Management" Version="11.0.1" />
+    <PackageReference Include="Intel.ML.OnnxRuntime.OpenVino" Version="1.24.1" />
+    <PackageReference Include="oneAPI.LevelZero.NET" Version="1.21.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="localaiupscaler.ico">
+      <LogicalName>LocalAIUpscaler.localaiupscaler.ico</LogicalName>
+    </EmbeddedResource>
+    <Content Include="src\main\models-onnx\*.onnx">
+      <CopyToOutputDirectory>Never</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <Link>models-onnx\%(Filename)%(Extension)</Link>
+    </Content>
+    <EmbeddedResource Include="src\main\assets\button_general_orange.png">
+      <LogicalName>LocalAIUpscaler.assets.button_general_orange.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="src\main\assets\button_general_purple.png">
+      <LogicalName>LocalAIUpscaler.assets.button_general_purple.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="src\main\assets\button_general.png">
+      <LogicalName>LocalAIUpscaler.assets.button_general.png</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="src\main\assets\league_spartan_black.ttf">
+      <LogicalName>LocalAIUpscaler.assets.league_spartan_black.ttf</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="src\main\assets\noto_emoji_bold.ttf">
+      <LogicalName>LocalAIUpscaler.assets.noto_emoji_bold.ttf</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="src\main\assets\league_spartan_bold.ttf">
+      <LogicalName>LocalAIUpscaler.assets.league_spartan_bold.ttf</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="src\main\assets\league_spartan_semi_bold.ttf">
+      <LogicalName>LocalAIUpscaler.assets.league_spartan_semi_bold.ttf</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="src\main\languages\*.json">
+      <LogicalName>LocalAIUpscaler.languages.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <Content Include="src\main\languages\*.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Link>languages\%(Filename)%(Extension)</Link>
+    </Content>
+    <Content Include="src\main\ffmpeg\*.dll" Condition="Exists('src\main\ffmpeg\avcodec-61.dll')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Link>ffmpeg\%(Filename)%(Extension)</Link>
+    </Content>
+  </ItemGroup>
+
+</Project>

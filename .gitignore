@@ -1,0 +1,46 @@
+# Large local ONNX models (21+ GB — distribute via HuggingFace / OpenModelDB / Releases)
+src/main/models-onnx/
+models-onnx/
+
+# Build & Publish outputs
+bin/
+obj/
+publish/
+installer/out/
+tests/bin/
+tests/obj/
+nvprobe/bin/
+nvprobe/obj/
+*.nupkg
+*.snupkg
+*.wixobj
+*.wixpdb
+
+# IDE & Editor
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.dotsettings.user
+
+# Logs & Temp
+logs/
+*.log
+*.tmp
+*.temp
+*.bak
+*.part_*
+*.checkpoint.json
+*.crash
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Python / Scratch
+__pycache__/
+*.pyc

@@ -1,0 +1,733 @@
+using System.Diagnostics;
+using System.Drawing;
+using System.Reflection;
+using System.Runtime.InteropServices;
+
+namespace LocalAIUpscaler;
+
+/// <summary>
+/// Headless CLI engine running via the "LAIU" command on PowerShell 5.1 / 7+ and CMD.
+/// Environment variables (LAIU_*) are read as defaults; command-line flags take precedence.
+/// </summary>
+public static class CliRunner
+{
+    private const int ATTACH_PARENT_PROCESS = -1;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AttachConsole(int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AllocConsole();
+
+    private static readonly HashSet<string> s_cliCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "--help", "-h", "help", "/?",
+        "--version", "-v", "version",
+        "devices", "models", "info",
+        "image", "video", "audio", "batch",
+        "telemetry", "logs", "env", "install-path"
+    };
+
+    public static bool ShouldRunCli(string[] args)
+    {
+        if (args.Length > 0 && s_cliCommands.Contains(args[0]))
+            return true;
+        if (args.Any(a => a.Equals("--cli", StringComparison.OrdinalIgnoreCase)
+                       || a.Equals("--help", StringComparison.OrdinalIgnoreCase)
+                       || a.Equals("-h", StringComparison.OrdinalIgnoreCase)
+                       || a.Equals("--version", StringComparison.OrdinalIgnoreCase)
+                       || a.Equals("-v", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        return IsEnvTrue("LAIU_CLI");
+    }
+
+    public static void AttachParentConsoleIfNeeded()
+    {
+        try
+        {
+            if (Console.IsOutputRedirected || Console.IsErrorRedirected)
+                return;
+            if (!AttachConsole(ATTACH_PARENT_PROCESS))
+                AllocConsole();
+
+            Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), System.Text.Encoding.UTF8) { AutoFlush = true });
+            Console.SetError(new StreamWriter(Console.OpenStandardError(), System.Text.Encoding.UTF8) { AutoFlush = true });
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
+        }
+        catch { }
+    }
+
+    public static async Task<int> RunAsync(string[] args)
+    {
+        bool quiet = IsEnvTrue("LAIU_QUIET") || HasFlag(args, "--quiet") || HasFlag(args, "-Q");
+        bool verbose = HasFlag(args, "--verbose");
+        AppLogger.Verbose = verbose;
+        AppLogger.ConsoleOutputEnabled = verbose;
+        AppLogger.FileLoggingEnabled = true;
+        AppLogger.Info("CLI invoked: {0}", string.Join(' ', args));
+
+        if (args.Length == 0 || IsHelpArg(args[0]) || HasFlag(args, "--help") || HasFlag(args, "-h"))
+        {
+            PrintHelp();
+            return 0;
+        }
+
+        string cmd = args[0].ToLowerInvariant();
+        if (cmd is "--cli" && args.Length > 1)
+        {
+            args = args.Skip(1).ToArray();
+            cmd = args[0].ToLowerInvariant();
+        }
+
+        using var cts = new CancellationTokenSource();
+        ConsoleCancelEventHandler cancelHandler = (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+            if (!quiet) Console.Error.WriteLine("\n[İptal] İşlem durduruluyor...");
+        };
+        Console.CancelKeyPress += cancelHandler;
+
+        try
+        {
+            return cmd switch
+            {
+                "--version" or "-v" or "version" => RunVersion(),
+                "devices" => RunDevices(),
+                "models" => RunModels(args),
+                "info" => RunInfo(args),
+                "env" => RunEnv(),
+                "logs" => RunLogs(args),
+                "telemetry" => RunTelemetry(args),
+                "install-path" => RunInstallPath(),
+                "image" => await RunImageAsync(args, quiet, cts.Token),
+                "video" => await RunVideoAsync(args, quiet, cts.Token),
+                "audio" => await RunAudioAsync(args, quiet, cts.Token),
+                "batch" => await RunBatchAsync(args, quiet, cts.Token),
+                _ => UnknownCommand(cmd)
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            TelemetryStore.RecordCancelled();
+            AppLogger.Warn("CLI operation cancelled.");
+            Console.Error.WriteLine(Loc.T("cli.cancelled"));
+            return 130;
+        }
+        catch (Exception ex)
+        {
+            TelemetryStore.RecordFailed();
+            AppLogger.Error(ex, "CLI error");
+            Console.Error.WriteLine(Loc.F("cli.error", ex.Message));
+            if (HasFlag(args, "--verbose"))
+                Console.Error.WriteLine(ex.ToString());
+            return 1;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= cancelHandler;
+            try { Console.Out.Flush(); Console.Error.Flush(); } catch { }
+            AppLogger.FlushAndClose();
+        }
+    }
+
+    private static bool IsHelpArg(string a) =>
+        a.Equals("--help", StringComparison.OrdinalIgnoreCase)
+        || a.Equals("-h", StringComparison.OrdinalIgnoreCase)
+        || a.Equals("help", StringComparison.OrdinalIgnoreCase)
+        || a == "/?";
+
+    private static int UnknownCommand(string cmd)
+    {
+        Console.Error.WriteLine(Loc.F("cli.unknown_cmd", cmd));
+        return 2;
+    }
+
+    public static void PrintHelp()
+    {
+        string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.0";
+        Console.WriteLine(Loc.F("cli.help.header", ver));
+        Console.WriteLine();
+        Console.WriteLine(Loc.T("cli.help.usage_title"));
+        Console.WriteLine("  LAIU <command> [options]");
+        Console.WriteLine("  LAIU --help | -h | --version | -v");
+        Console.WriteLine();
+        Console.WriteLine(Loc.T("cli.help.commands_title"));
+        Console.WriteLine(Loc.T("cli.help.cmd.image"));
+        Console.WriteLine(Loc.T("cli.help.cmd.video"));
+        Console.WriteLine(Loc.T("cli.help.cmd.audio"));
+        Console.WriteLine(Loc.T("cli.help.cmd.batch"));
+        Console.WriteLine(Loc.T("cli.help.cmd.models"));
+        Console.WriteLine(Loc.T("cli.help.cmd.devices"));
+        Console.WriteLine(Loc.T("cli.help.cmd.info"));
+        Console.WriteLine(Loc.T("cli.help.cmd.telemetry"));
+        Console.WriteLine(Loc.T("cli.help.cmd.logs"));
+        Console.WriteLine(Loc.T("cli.help.cmd.env"));
+        Console.WriteLine(Loc.T("cli.help.cmd.install_path"));
+        Console.WriteLine();
+        Console.WriteLine(Loc.T("cli.help.common_title"));
+        Console.WriteLine(Loc.T("cli.help.common_body"));
+        Console.WriteLine();
+        Console.WriteLine(Loc.T("cli.help.image_title"));
+        Console.WriteLine(Loc.T("cli.help.image_body"));
+        Console.WriteLine();
+        Console.WriteLine(Loc.T("cli.help.video_title"));
+        Console.WriteLine(Loc.T("cli.help.video_body"));
+        Console.WriteLine();
+        Console.WriteLine(Loc.T("cli.help.audio_title"));
+        Console.WriteLine(Loc.T("cli.help.audio_body"));
+        Console.WriteLine();
+        Console.WriteLine(Loc.T("cli.help.batch_title"));
+        Console.WriteLine(Loc.T("cli.help.batch_body"));
+        Console.WriteLine();
+        Console.WriteLine(Loc.T("cli.help.env_title"));
+        Console.WriteLine(Loc.T("cli.help.env_body"));
+    }
+
+    private static int RunVersion()
+    {
+        string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
+        Console.WriteLine($"Local AI Upscaler (LAIU) v{ver}");
+        Console.WriteLine($".NET: {Environment.Version} | OS: {RuntimeInformation.OSDescription} | x64: {Environment.Is64BitProcess}");
+        var topo = CpuTopologyScheduler.Topology;
+        Console.WriteLine($"CPU: {(topo.IsHybrid ? $"Hibrit (P={topo.PCoreLogicalCount}, E={topo.ECoreLogicalCount})" : $"{topo.PhysicalCoreCount}P / {topo.LogicalCoreCount}T")}");
+        Console.WriteLine($"SIMD: {SimdMatrix.DescribeMatrix()}");
+        return 0;
+    }
+
+    private static int RunDevices()
+    {
+        var devices = DeviceEnumerator.EnumerateDevices();
+        Console.WriteLine(Loc.F("cli.devices.header", devices.Count));
+        for (int i = 0; i < devices.Count; i++)
+        {
+            var d = devices[i];
+            Console.WriteLine($"  [{i}] {d.DisplayName}  (DXGI={d.DxgiIndex}, Vendor={d.VendorName}, OV={d.OvDeviceId})");
+        }
+        return 0;
+    }
+
+    private static int RunModels(string[] args)
+    {
+        string typeFilter = (GetOption(args, "--type", "-t") ?? "all").ToLowerInvariant();
+        var models = DiscoverModels();
+
+        IEnumerable<(string File, string Path, ModelItem Entry)> filtered = models;
+        filtered = typeFilter switch
+        {
+            "audio" or "ses" => filtered.Where(m => ModelCatalog.IsAudioModel(m.Entry)),
+            "interp" or "fps" => filtered.Where(m => m.Entry.ModelType == "Frame Interpolate"),
+            "image" or "video" or "upscale" => filtered.Where(m => !ModelCatalog.IsAudioModel(m.Entry) && m.Entry.ModelType != "Frame Interpolate"),
+            _ => filtered
+        };
+
+        var list = filtered.ToList();
+        Console.WriteLine(Loc.F("cli.models.header", list.Count, typeFilter));
+        foreach (var m in list)
+        {
+            string kind = ModelCatalog.IsAudioModel(m.Entry) ? "Ses" : (m.Entry.ModelType == "Frame Interpolate" ? "FPS" : "Görsel/Video");
+            Console.WriteLine($"  [{kind,-12}] {m.Entry.DisplayName,-36} ({m.File})");
+        }
+        return 0;
+    }
+
+    private static int RunInfo(string[] args)
+    {
+        if (args.Length < 2 || !File.Exists(args[1]))
+        {
+            Console.Error.WriteLine("Kullanım: LAIU info <dosya_yolu>");
+            return 2;
+        }
+        string path = Path.GetFullPath(args[1]);
+        string ext = Path.GetExtension(path).ToLowerInvariant();
+        var fi = new FileInfo(path);
+        Console.WriteLine($"Dosya: {fi.Name} ({fi.Length / 1024.0 / 1024.0:F2} MB)");
+
+        if (BatchDirectoryScanner.GetExtensionsForEngine("Image").Contains(ext, StringComparer.OrdinalIgnoreCase))
+        {
+            using var img = Image.FromFile(path);
+            Console.WriteLine($"Tür: Görsel | Çözünürlük: {img.Width}×{img.Height} | Format: {img.PixelFormat}");
+            return 0;
+        }
+        if (BatchDirectoryScanner.GetExtensionsForEngine("Video").Contains(ext, StringComparer.OrdinalIgnoreCase))
+        {
+            using var dummy = new OnnxDirectMlUpscaler();
+            var vp = new VideoProcessor(dummy);
+            var vi = vp.GetVideoInfo(path);
+            if (vi == null) { Console.Error.WriteLine("Video bilgisi okunamadı."); return 1; }
+            Console.WriteLine($"Tür: Video | Çözünürlük: {vi.Width}×{vi.Height} | FPS: {vi.FrameRate:F2} | Kare: {vi.TotalFrames} | Süre: {vi.Duration:hh\\:mm\\:ss} | Codec: {vi.Codec}");
+            return 0;
+        }
+        if (BatchDirectoryScanner.GetExtensionsForEngine("Audio").Contains(ext, StringComparer.OrdinalIgnoreCase))
+        {
+            var ai = AudioProcessor.GetAudioInfo(path);
+            if (ai == null) { Console.Error.WriteLine("Ses bilgisi okunamadı."); return 1; }
+            Console.WriteLine($"Tür: Ses | Örnekleme: {ai.SampleRate} Hz | Kanal: {ai.Channels} | Süre: {ai.Duration:mm\\:ss} | Codec: {ai.CodecName}");
+            return 0;
+        }
+
+        Console.Error.WriteLine($"Desteklenmeyen uzantı: {ext}");
+        return 1;
+    }
+
+    private static int RunEnv()
+    {
+        string[] keys =
+        {
+            "LAIU_MODEL", "LAIU_DEVICE", "LAIU_BACKEND", "LAIU_OUTPUT",
+            "LAIU_SCALE", "LAIU_AUDIO_SR", "LAIU_AUDIO_BITS", "LAIU_AUDIO_FMT",
+            "LAIU_SKIP_EXISTING", "LAIU_AUTO_RENAME", "LAIU_NO_META",
+            "LAIU_QUIET", "LAIU_CLI"
+        };
+        Console.WriteLine(Loc.T("cli.env.header"));
+        foreach (var k in keys)
+        {
+            string? v = Environment.GetEnvironmentVariable(k);
+            Console.WriteLine($"  {k,-20} = {(string.IsNullOrEmpty(v) ? Loc.T("cli.env.unset") : v)}");
+        }
+        return 0;
+    }
+
+    private static int RunLogs(string[] args)
+    {
+        AppLogger.Flush();
+        Directory.CreateDirectory(AppLogger.LogDirectory);
+        int count = Directory.EnumerateFiles(AppLogger.LogDirectory, "laiu-*.log").Count();
+        Console.WriteLine(Loc.F("cli.logs.header", AppLogger.LogDirectory));
+        Console.WriteLine(Loc.F("cli.logs.current", string.IsNullOrEmpty(AppLogger.CurrentLogFilePath) ? "-" : AppLogger.CurrentLogFilePath));
+        Console.WriteLine(Loc.F("cli.logs.count", count));
+        if (HasFlag(args, "--open"))
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{AppLogger.LogDirectory}\"") { UseShellExecute = true });
+        }
+        return 0;
+    }
+
+    private static int RunTelemetry(string[] args)
+    {
+        if (HasFlag(args, "--reset"))
+        {
+            TelemetryStore.Reset();
+            Console.WriteLine(Loc.T("cli.telemetry.reset_done"));
+            return 0;
+        }
+        var s = TelemetryStore.GetSnapshot();
+        Console.WriteLine(Loc.T("cli.telemetry.header"));
+        Console.WriteLine($"Görsel Yükseltme    : {s.TotalImagesUpscaled}");
+        Console.WriteLine($"Video Yükseltme     : {s.TotalVideosUpscaled}");
+        Console.WriteLine($"Frame Interpolation : {s.TotalFrameInterpolations}");
+        Console.WriteLine($"Ses İyileştirme     : {s.TotalAudioProcessed}");
+        Console.WriteLine($"Toplu İşlem (Batch) : {s.TotalBatchJobs}");
+        Console.WriteLine($"Atlanan / Hata / İpt: {s.TotalSkippedFiles} / {s.TotalFailedJobs} / {s.TotalCancelledJobs}");
+        Console.WriteLine($"Toplam AI Süresi    : {TimeSpan.FromSeconds(s.TotalProcessingSeconds):hh\\:mm\\:ss}");
+        Console.WriteLine($"Video Kare / Ses dk : {s.TotalVideoFramesProcessed:N0} / {s.TotalAudioMinutesProcessed:F1} dk");
+        Console.WriteLine($"En Çok Kullanılan   : {s.GetTopModel()}");
+        Console.WriteLine($"Arka Uçlar          : {(s.BackendUsage.Count == 0 ? "—" : string.Join(", ", s.BackendUsage.Select(kv => $"{kv.Key}={kv.Value}")))}");
+        Console.WriteLine($"Dosya               : {TelemetryStore.StoragePath}");
+        return 0;
+    }
+
+    public static int RunInstallPath()
+    {
+        string exeDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar);
+        string exePath = Path.Combine(exeDir, "LocalAIUpscaler.exe");
+        string shimPath = Path.Combine(exeDir, "LAIU.cmd");
+
+        // Wrapper script providing synchronous output for PowerShell 5.1 / 7+ and CMD
+        string shimContent = $"@echo off\r\n\"{exePath}\" %*\r\nexit /b %ERRORLEVEL%\r\n";
+        File.WriteAllText(shimPath, shimContent, System.Text.Encoding.ASCII);
+
+        string currentPath = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) ?? string.Empty;
+        var parts = currentPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        bool alreadyInPath = parts.Any(p => string.Equals(p.TrimEnd('\\'), exeDir, StringComparison.OrdinalIgnoreCase));
+
+        if (!alreadyInPath)
+        {
+            string updated = string.IsNullOrEmpty(currentPath) ? exeDir : $"{currentPath.TrimEnd(';')};{exeDir}";
+            Environment.SetEnvironmentVariable("PATH", updated, EnvironmentVariableTarget.User);
+            Console.WriteLine(Loc.F("cli.install.added", exeDir));
+        }
+        else
+        {
+            Console.WriteLine(Loc.F("cli.install.exists", exeDir));
+        }
+        Console.WriteLine(Loc.F("cli.install.shim", shimPath));
+        Console.WriteLine(Loc.T("cli.install.hint"));
+        return 0;
+    }
+
+    private static async Task<int> RunImageAsync(string[] args, bool quiet, CancellationToken ct)
+    {
+        string? input = GetOption(args, "--input", "-i");
+        if (string.IsNullOrWhiteSpace(input) || !File.Exists(input))
+        {
+            Console.Error.WriteLine("Hata: Geçerli bir girdi görseli belirtin (-i <dosya>).");
+            return 2;
+        }
+        input = Path.GetFullPath(input);
+        string outDir = ResolveOutputDir(args, input);
+        string modelPath = ResolveModelPath(args, expectAudio: false);
+        var device = ResolveDevice(args);
+        string backend = ResolveBackend(args);
+        int scale = ResolveIntOption(args, "--scale", "-s", "LAIU_SCALE", 4, 1, 8);
+        bool skipExisting = ResolveBool(args, "--skip-existing", "LAIU_SKIP_EXISTING");
+        bool autoRename = ResolveBool(args, "--auto-rename", "LAIU_AUTO_RENAME");
+        bool preserveMeta = !ResolveBool(args, "--no-meta", "LAIU_NO_META");
+        bool lossy = HasFlag(args, "--lossy");
+        bool lossless = !lossy;
+        int quality = ResolveIntOption(args, "--quality", "-q", null, 90, 1, 100);
+        string format = (GetOption(args, "--format") ?? "auto").ToLowerInvariant();
+
+        ImageProcessor.PreferredOutputFormat = format;
+
+        var sw = Stopwatch.StartNew();
+        using var upscaler = new OnnxDirectMlUpscaler();
+        if (!quiet) Console.WriteLine($"[Görsel] Model yükleniyor: {Path.GetFileName(modelPath)} ({backend} / {device.Name})");
+        upscaler.LoadModel(device, modelPath, backend);
+
+        string outBase = Path.Combine(outDir, $"{Path.GetFileNameWithoutExtension(input)}_upscaled_{scale}x");
+        string probeExt = format == "auto" ? (lossy ? ".jpg" : ".png") : (format == "jpg" ? ".jpg" : $".{format}");
+        string resolved = AppSettingsStore.ResolveOutputConflict(outBase + probeExt, skipExisting, autoRename, out bool skipped);
+        if (skipped)
+        {
+            TelemetryStore.RecordSkipped();
+            if (!quiet) Console.WriteLine(Loc.F("cli.skipped", resolved));
+            return 0;
+        }
+        string targetBase = Path.Combine(Path.GetDirectoryName(resolved) ?? outDir, Path.GetFileNameWithoutExtension(resolved));
+
+        using var src = new Bitmap(input);
+        using var res = upscaler.UpscaleImageTiled(src, scale, 0, 0, null, ct, isVideo: false);
+        string saved = ImageProcessor.SaveWithOptions(res, targetBase, lossless, lossy, quality, preserveMeta ? input : null);
+        sw.Stop();
+
+        TelemetryStore.RecordImageCompleted(Path.GetFileNameWithoutExtension(modelPath), backend, sw.Elapsed.TotalSeconds);
+        if (!quiet) Console.WriteLine(Loc.F("cli.saved_image", saved, res.Width, res.Height, sw.Elapsed.TotalSeconds));
+        return 0;
+    }
+
+    private static async Task<int> RunVideoAsync(string[] args, bool quiet, CancellationToken ct)
+    {
+        string? input = GetOption(args, "--input", "-i");
+        if (string.IsNullOrWhiteSpace(input) || !File.Exists(input))
+        {
+            Console.Error.WriteLine("Hata: Geçerli bir girdi videosu belirtin (-i <dosya>).");
+            return 2;
+        }
+        input = Path.GetFullPath(input);
+        string outDir = ResolveOutputDir(args, input);
+        string modelPath = ResolveModelPath(args, expectAudio: false);
+        var device = ResolveDevice(args);
+        string backend = ResolveBackend(args);
+        int scale = ResolveIntOption(args, "--scale", "-s", "LAIU_SCALE", 2, 1, 8);
+        bool skipExisting = ResolveBool(args, "--skip-existing", "LAIU_SKIP_EXISTING");
+        bool autoRename = ResolveBool(args, "--auto-rename", "LAIU_AUTO_RENAME");
+
+        string codec = GetOption(args, "--codec") ?? "libx265";
+        string container = (GetOption(args, "--container") ?? "mp4").TrimStart('.').ToLowerInvariant();
+        int crf = ResolveIntOption(args, "--crf", null, null, 18, 0, 51);
+        string pixFmt = GetOption(args, "--pix-fmt") ?? "yuv420p10le";
+
+        var encSettings = VideoProcessor.EncoderSettings.HighQuality with
+        {
+            CodecName = codec,
+            ContainerFormat = container,
+            Crf = crf,
+            PixelFormat = pixFmt
+        };
+
+        string outPath = Path.Combine(outDir, $"{Path.GetFileNameWithoutExtension(input)}_upscaled_{scale}x.{container}");
+        outPath = AppSettingsStore.ResolveOutputConflict(outPath, skipExisting, autoRename, out bool skipped);
+        if (skipped)
+        {
+            TelemetryStore.RecordSkipped();
+            if (!quiet) Console.WriteLine($"[Atlandı] Mevcut dosya korundu: {outPath}");
+            return 0;
+        }
+
+        var sw = Stopwatch.StartNew();
+        using var upscaler = new OnnxDirectMlUpscaler();
+        if (!quiet) Console.WriteLine($"[Video] Model yükleniyor: {Path.GetFileName(modelPath)} ({backend} / {device.Name})");
+        upscaler.LoadModel(device, modelPath, backend);
+
+        var vp = new VideoProcessor(upscaler);
+        var vi = vp.GetVideoInfo(input);
+        long totalFrames = vi?.TotalFrames ?? 0;
+        var entry = ModelCatalog.Classify(Path.GetFileName(modelPath), modelPath);
+        bool isInterp = entry.ModelType == "Frame Interpolate";
+
+        int lastPct = -1;
+        var prog = new Progress<VideoProcessor.VideoProcessingProgress>(p =>
+        {
+            if (quiet) return;
+            int pct = (int)Math.Clamp(p.Percentage, 0, 100);
+            if (pct != lastPct && (pct % 5 == 0 || pct == 100))
+            {
+                lastPct = pct;
+                Console.Write($"\r  İlerleme: {pct,3}% ({p.CurrentFrame}/{p.TotalFrames})   ");
+            }
+        });
+
+        int doneFrames = await vp.UpscaleVideoAsync(input, outPath, scale, 0, 0, encSettings, null, prog, ct);
+        if (!quiet) Console.WriteLine();
+        sw.Stop();
+
+        TelemetryStore.RecordVideoCompleted(Path.GetFileNameWithoutExtension(modelPath), backend, sw.Elapsed.TotalSeconds, doneFrames > 0 ? doneFrames : totalFrames, isInterp);
+        if (!quiet) Console.WriteLine(Loc.F("cli.saved_video", outPath, sw.Elapsed.TotalSeconds));
+        return 0;
+    }
+
+    private static async Task<int> RunAudioAsync(string[] args, bool quiet, CancellationToken ct)
+    {
+        string? input = GetOption(args, "--input", "-i");
+        if (string.IsNullOrWhiteSpace(input) || !File.Exists(input))
+        {
+            Console.Error.WriteLine("Hata: Geçerli bir girdi ses/video dosyası belirtin (-i <dosya>).");
+            return 2;
+        }
+        input = Path.GetFullPath(input);
+        string outDir = ResolveOutputDir(args, input);
+        string modelPath = ResolveModelPath(args, expectAudio: true);
+        var device = ResolveDevice(args);
+        string backend = ResolveBackend(args);
+        int sr = ResolveIntOption(args, "--sr", null, "LAIU_AUDIO_SR", 96000, 48000, 192000);
+        int bits = ResolveIntOption(args, "--bits", null, "LAIU_AUDIO_BITS", 24, 16, 32);
+        string format = (GetOption(args, "--format") ?? Environment.GetEnvironmentVariable("LAIU_AUDIO_FMT") ?? "flac").ToLowerInvariant();
+        bool useSoxr = !HasFlag(args, "--no-soxr");
+        bool skipExisting = ResolveBool(args, "--skip-existing", "LAIU_SKIP_EXISTING");
+        bool autoRename = ResolveBool(args, "--auto-rename", "LAIU_AUTO_RENAME");
+        bool preserveMeta = !ResolveBool(args, "--no-meta", "LAIU_NO_META");
+
+        string ext = format switch
+        {
+            "wavpack" => ".wv",
+            "alac" or "aac" => ".m4a",
+            _ => $".{format}"
+        };
+        string outPath = Path.Combine(outDir, $"{Path.GetFileNameWithoutExtension(input)}_ai_{sr / 1000}k{ext}");
+        outPath = AppSettingsStore.ResolveOutputConflict(outPath, skipExisting, autoRename, out bool skipped);
+        if (skipped)
+        {
+            TelemetryStore.RecordSkipped();
+            if (!quiet) Console.WriteLine($"[Atlandı] Mevcut dosya korundu: {outPath}");
+            return 0;
+        }
+
+        var settings = new AudioProcessingSettings(
+            TargetSampleRate: sr,
+            BitDepth: bits,
+            OutputFormat: format,
+            UseLibSoxr: useSoxr,
+            SoxrPrecision: useSoxr ? 28.0 : 20.0);
+
+        var sw = Stopwatch.StartNew();
+        if (!quiet) Console.WriteLine($"[Ses] Model: {Path.GetFileName(modelPath)} | Hedef: {sr} Hz • {bits}-bit • {format}");
+        int lastPct = -1;
+        var prog = new Progress<(double percent, string status)>(p =>
+        {
+            if (quiet) return;
+            int pct = (int)Math.Clamp(p.percent, 0, 100);
+            if (pct != lastPct && (pct % 10 == 0 || pct == 100))
+            {
+                lastPct = pct;
+                Console.Write($"\r  İlerleme: {pct,3}% — {p.status}   ");
+            }
+        });
+
+        var res = await AudioProcessor.ProcessAudioFileAsync(input, outPath, modelPath, device, backend, settings, prog, ct);
+        if (!quiet) Console.WriteLine();
+        sw.Stop();
+
+        TelemetryStore.RecordAudioCompleted(Path.GetFileNameWithoutExtension(modelPath), backend, sw.Elapsed.TotalSeconds, res.Duration.TotalSeconds);
+        if (!quiet) Console.WriteLine(Loc.F("cli.saved_audio", res.OutputPath, res.AfterSampleRate, sw.Elapsed.TotalSeconds));
+        return 0;
+    }
+
+    private static async Task<int> RunBatchAsync(string[] args, bool quiet, CancellationToken ct)
+    {
+        string? folder = GetOption(args, "--input", "-i");
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+        {
+            Console.Error.WriteLine("Hata: Geçerli bir girdi klasörü belirtin (-i <klasör>).");
+            return 2;
+        }
+        string typeRaw = (GetOption(args, "--type", "-t") ?? "image").ToLowerInvariant();
+        string mode = typeRaw switch
+        {
+            "audio" or "ses" => "Audio",
+            "video" => "Video",
+            _ => "Image"
+        };
+
+        var files = BatchDirectoryScanner.EnumerateSupportedFiles(folder, mode);
+        if (files.Count == 0)
+        {
+            Console.WriteLine(Loc.T("cli.batch.empty"));
+            return 0;
+        }
+
+        if (!quiet) Console.WriteLine(Loc.F("cli.batch.start", mode, files.Count));
+        int ok = 0, fail = 0;
+        for (int i = 0; i < files.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!quiet) Console.WriteLine($"\n[{i + 1}/{files.Count}] {Path.GetFileName(files[i])}");
+            var subArgs = ReplaceInputArg(args.Skip(1).ToArray(), files[i]);
+            int rc = mode switch
+            {
+                "Audio" => await RunAudioAsync(subArgs, quiet, ct),
+                "Video" => await RunVideoAsync(subArgs, quiet, ct),
+                _ => await RunImageAsync(subArgs, quiet, ct)
+            };
+            if (rc == 0) ok++; else fail++;
+        }
+
+        TelemetryStore.RecordBatchCompleted();
+        if (!quiet) Console.WriteLine(Loc.F("cli.batch.done", ok, fail));
+        return fail == 0 ? 0 : 1;
+    }
+
+    // ==================== HELPER PARSERS ====================
+
+    private static List<(string File, string Path, ModelItem Entry)> DiscoverModels()
+    {
+        var dirs = new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "onnx"),
+            Path.Combine(Environment.CurrentDirectory, "onnx")
+        }.Distinct(StringComparer.OrdinalIgnoreCase);
+
+        var result = new List<(string File, string Path, ModelItem Entry)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in dirs)
+        {
+            if (!Directory.Exists(d)) continue;
+            foreach (var f in Directory.EnumerateFiles(d, "*.onnx", SearchOption.AllDirectories))
+            {
+                string name = Path.GetFileName(f);
+                if (ModelCatalog.IsHiddenCompanionModel(name)) continue;
+                if (!seen.Add(name)) continue;
+                result.Add((name, f, ModelCatalog.Classify(name, f)));
+            }
+        }
+        return result.OrderBy(m => m.Entry.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static string ResolveModelPath(string[] args, bool expectAudio)
+    {
+        string? raw = GetOption(args, "--model", "-m") ?? Environment.GetEnvironmentVariable("LAIU_MODEL");
+        if (!string.IsNullOrWhiteSpace(raw) && File.Exists(raw))
+            return Path.GetFullPath(raw);
+
+        var models = DiscoverModels()
+            .Where(m => expectAudio ? ModelCatalog.IsAudioModel(m.Entry) : !ModelCatalog.IsAudioModel(m.Entry))
+            .ToList();
+
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            var match = models.FirstOrDefault(m =>
+                m.File.Contains(raw, StringComparison.OrdinalIgnoreCase)
+                || m.Entry.DisplayName.Contains(raw, StringComparison.OrdinalIgnoreCase));
+            if (match.Path != null) return match.Path;
+            throw new FileNotFoundException($"Model bulunamadı: '{raw}' (listelemek için: LAIU models)");
+        }
+
+        if (models.Count > 0) return models[0].Path;
+        throw new FileNotFoundException("onnx/ klasöründe uygun ONNX modeli bulunamadı.");
+    }
+
+    private static DeviceEnumerator.DeviceInfo ResolveDevice(string[] args)
+    {
+        var devices = DeviceEnumerator.EnumerateDevices();
+        string? raw = GetOption(args, "--device", "-d") ?? Environment.GetEnvironmentVariable("LAIU_DEVICE");
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            if (int.TryParse(raw, out int idx) && idx >= 0 && idx < devices.Count)
+                return devices[idx];
+            var byName = devices.FirstOrDefault(d => d.Name.Contains(raw, StringComparison.OrdinalIgnoreCase)
+                                                  || d.DisplayName.Contains(raw, StringComparison.OrdinalIgnoreCase));
+            if (byName != null) return byName;
+            throw new InvalidOperationException($"Cihaz bulunamadı: '{raw}' (listelemek için: LAIU devices)");
+        }
+        return DeviceEnumerator.SelectBestDevice(devices)
+            ?? throw new InvalidOperationException("Kullanılabilir hesaplama cihazı bulunamadı.");
+    }
+
+    private static string ResolveBackend(string[] args) =>
+        GetOption(args, "--backend", "-b")
+        ?? Environment.GetEnvironmentVariable("LAIU_BACKEND")
+        ?? "DirectML";
+
+    private static string ResolveOutputDir(string[] args, string inputPath)
+    {
+        string? raw = GetOption(args, "--output", "-o") ?? Environment.GetEnvironmentVariable("LAIU_OUTPUT");
+        string dir = string.IsNullOrWhiteSpace(raw)
+            ? (Path.GetDirectoryName(inputPath) ?? Environment.CurrentDirectory)
+            : Path.GetFullPath(raw);
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    private static int ResolveIntOption(string[] args, string longFlag, string? shortFlag, string? envKey, int fallback, int min, int max)
+    {
+        string? raw = shortFlag != null ? GetOption(args, longFlag, shortFlag) : GetOption(args, longFlag);
+        if (string.IsNullOrWhiteSpace(raw) && !string.IsNullOrEmpty(envKey))
+            raw = Environment.GetEnvironmentVariable(envKey);
+        return int.TryParse(raw, out int val) ? Math.Clamp(val, min, max) : fallback;
+    }
+
+    private static bool ResolveBool(string[] args, string flag, string envKey) =>
+        HasFlag(args, flag) || IsEnvTrue(envKey);
+
+    private static bool IsEnvTrue(string key)
+    {
+        string? v = Environment.GetEnvironmentVariable(key);
+        return v != null && (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase) || v.Equals("yes", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool HasFlag(string[] args, params string[] flags) =>
+        args.Any(a => flags.Any(f => a.Equals(f, StringComparison.OrdinalIgnoreCase)));
+
+    private static string? GetOption(string[] args, params string[] keys)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            foreach (var k in keys)
+            {
+                if (args[i].Equals(k, StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    return args[i + 1];
+                if (args[i].StartsWith(k + "=", StringComparison.OrdinalIgnoreCase))
+                    return args[i].Substring(k.Length + 1);
+            }
+        }
+        return null;
+    }
+
+    private static string[] ReplaceInputArg(string[] args, string newInput)
+    {
+        var list = new List<string>();
+        bool replaced = false;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if ((args[i].Equals("-i", StringComparison.OrdinalIgnoreCase) || args[i].Equals("--input", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
+            {
+                list.Add("-i");
+                list.Add(newInput);
+                i++;
+                replaced = true;
+            }
+            else if (args[i].StartsWith("--input=", StringComparison.OrdinalIgnoreCase))
+            {
+                list.Add("-i");
+                list.Add(newInput);
+                replaced = true;
+            }
+            else
+            {
+                list.Add(args[i]);
+            }
+        }
+        if (!replaced) { list.Add("-i"); list.Add(newInput); }
+        return list.ToArray();
+    }
+}
