@@ -1220,6 +1220,41 @@ public sealed class MainForm : Form
             _statusLabel.Text = Loc.T("main.status.ready_begin");
         }
         UpdateStartButton();
+        _ = CheckForUpdatesInBackgroundAsync();
+    }
+
+    private async Task CheckForUpdatesInBackgroundAsync()
+    {
+        var result = await AutoUpdater.CheckForUpdatesAsync();
+        if (!result.IsUpdateAvailable || result.LatestVersion == null || IsDisposed)
+            return;
+
+        BeginInvoke(new Action(async () =>
+        {
+            if (IsDisposed) return;
+            var answer = MessageBox.Show(
+                this,
+                $"Yeni sürüm mevcut: {result.TagName} (Mevcut: v{result.CurrentVersion.ToString(3)})\n\n" +
+                $"Güncelleme MSI paketi ({result.MsiSizeBytes / 1024.0 / 1024.0:F1} MB) indirilsin ve ayarlarınız korunarak kurulsun mu?",
+                "Güncelleme Mevcut — Local AI Upscaler",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information);
+
+            if (answer != DialogResult.Yes)
+                return;
+
+            try
+            {
+                _statusLabel.Text = $"Güncelleme indiriliyor ({result.TagName})...";
+                string msiPath = await AutoUpdater.DownloadMsiAsync(result);
+                AutoUpdater.LaunchMsiUpgradeAndExit(msiPath, exitCurrentApp: true);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error(ex, "Auto-update failed");
+                MessageBox.Show(this, $"Güncelleme başarısız oldu: {ex.Message}", "Güncelleme Hatası", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }));
     }
 
     private void OnHardwareOrModelSelectionChanged(object? sender, EventArgs e)

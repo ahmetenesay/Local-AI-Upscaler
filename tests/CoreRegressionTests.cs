@@ -955,4 +955,12 @@ public class CoreRegressionTests
         string desc = SimdMatrix.DescribeMatrix();
         Assert.False(string.IsNullOrWhiteSpace(desc));
     }
+
+    [Fact]
+    public void AutoUpdater_ParsesSemanticTagsCleanly()
+    {
+        Assert.Equal(new Version(1, 2, 0), AutoUpdater.ParseTagVersion("v1.2.0"));
+        Assert.Equal(new Version(2, 0, 1), AutoUpdater.ParseTagVersion("V2.0.1-beta.1"));
+        Assert.Null(AutoUpdater.ParseTagVersion("invalid-tag"));
+    }
 }

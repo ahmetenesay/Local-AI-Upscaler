@@ -25,7 +25,7 @@ public static class CliRunner
         "--version", "-v", "version",
         "devices", "models", "info",
         "image", "video", "audio", "batch",
-        "telemetry", "logs", "env", "install-path", "download-models"
+        "telemetry", "logs", "env", "install-path", "download-models", "update"
     };
 
     public static bool ShouldRunCli(string[] args)
@@ -101,6 +101,7 @@ public static class CliRunner
                 "telemetry" => RunTelemetry(args),
                 "install-path" => RunInstallPath(),
                 "download-models" => await RunDownloadModelsAsync(args, quiet, cts.Token),
+                "update" => await RunUpdateAsync(args, quiet, cts.Token),
                 "image" => await RunImageAsync(args, quiet, cts.Token),
                 "video" => await RunVideoAsync(args, quiet, cts.Token),
                 "audio" => await RunAudioAsync(args, quiet, cts.Token),
@@ -424,6 +425,38 @@ public static class CliRunner
         }
 
         if (!quiet) Console.WriteLine($"✓ Tamamlandı: {downloaded} indirildi, {skipped} zaten mevcut ({targetDir}).");
+        return 0;
+    }
+
+    private static async Task<int> RunUpdateAsync(string[] args, bool quiet, CancellationToken ct)
+    {
+        bool checkOnly = HasFlag(args, "--check");
+        if (!quiet) Console.WriteLine($"Güncelleme kontrol ediliyor ({AutoUpdater.RepoOwner}/{AutoUpdater.RepoName})...");
+        var res = await AutoUpdater.CheckForUpdatesAsync(ct);
+
+        if (res.LatestVersion == null)
+        {
+            Console.WriteLine($"Güncelleme kontrolü yapılamadı (çevrimdışı olabilir). Mevcut sürüm: v{res.CurrentVersion.ToString(3)}");
+            return 0;
+        }
+
+        if (!res.IsUpdateAvailable)
+        {
+            Console.WriteLine($"✓ Güncelsiniz: v{res.CurrentVersion.ToString(3)} (Son sürüm: {res.TagName})");
+            return 0;
+        }
+
+        Console.WriteLine($"Yeni sürüm bulundu: {res.TagName} (Mevcut: v{res.CurrentVersion.ToString(3)}, MSI: {res.MsiSizeBytes / 1024.0 / 1024.0:F1} MB)");
+        if (checkOnly)
+            return 0;
+
+        string msiPath = await AutoUpdater.DownloadMsiAsync(res, new Progress<double>(p =>
+        {
+            if (!quiet) Console.Write($"\r  İndiriliyor: {p:F0}%   ");
+        }), ct);
+        if (!quiet) Console.WriteLine($"\n✓ İndirildi: {msiPath}");
+        Console.WriteLine("MSI yükseltmesi başlatılıyor (mevcut sürüm kaldırılıp ayarlar korunarak yeni sürüm kurulacak)...");
+        AutoUpdater.LaunchMsiUpgradeAndExit(msiPath, exitCurrentApp: false);
         return 0;
     }
 
