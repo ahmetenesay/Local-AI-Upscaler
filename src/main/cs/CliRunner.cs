@@ -12,12 +12,20 @@ namespace LocalAIUpscaler;
 public static class CliRunner
 {
     private const int ATTACH_PARENT_PROCESS = -1;
+    private const int STD_OUTPUT_HANDLE = -11;
+    private const int STD_ERROR_HANDLE = -12;
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AttachConsole(int dwProcessId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AllocConsole();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetFileType(nint hFile);
 
     private static readonly HashSet<string> s_cliCommands = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -45,10 +53,18 @@ public static class CliRunner
     {
         try
         {
-            if (Console.IsOutputRedirected || Console.IsErrorRedirected)
+            nint hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+            // FILE_TYPE_DISK (1) or FILE_TYPE_PIPE (3) means stdout is genuinely redirected (e.g. | Out-String, > file)
+            uint fileType = (hOut != 0 && hOut != -1) ? GetFileType(hOut) : 0;
+            bool isActuallyRedirected = fileType == 1 || fileType == 3;
+            if (isActuallyRedirected)
                 return;
-            if (!AttachConsole(ATTACH_PARENT_PROCESS))
-                AllocConsole();
+
+            if (hOut == 0 || hOut == -1 || fileType == 0)
+            {
+                if (!AttachConsole(ATTACH_PARENT_PROCESS))
+                    AllocConsole();
+            }
 
             Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), System.Text.Encoding.UTF8) { AutoFlush = true });
             Console.SetError(new StreamWriter(Console.OpenStandardError(), System.Text.Encoding.UTF8) { AutoFlush = true });
