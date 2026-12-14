@@ -139,6 +139,7 @@
   "cli.help.cmd.devices": "  devices        List detected GPU / NPU / CPU devices",
   "cli.help.cmd.info": "  info <file>    Inspect media resolution, FPS, duration, or sample rate",
   "cli.help.cmd.telemetry": "  telemetry      Show cumulative usage and hardware stats (--reset to clear)",
+  "cli.help.cmd.download_models": "  download-models Download missing ONNX models from HuggingFace repo",
   "cli.help.cmd.logs": "  logs           Show event log folder and active log file (--open to open)",
   "cli.help.cmd.env": "  env            List active LAIU_* environment variables",
   "cli.help.cmd.install_path": "  install-path   Create LAIU.cmd shim and add folder to User PATH",

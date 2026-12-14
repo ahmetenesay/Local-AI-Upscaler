@@ -139,6 +139,7 @@
   "cli.help.cmd.devices": "  devices        Algılanan GPU / NPU / CPU cihazlarını listeler",
   "cli.help.cmd.info": "  info <dosya>   Medya dosyasının çözünürlük, FPS, süre, örnekleme hızı bilgisini gösterir",
   "cli.help.cmd.telemetry": "  telemetry      Birikimli kullanım ve donanım istatistiklerini gösterir (--reset ile sıfırlar)",
+  "cli.help.cmd.download_models": "  download-models HuggingFace reposundan eksik ONNX modellerini indirir",
   "cli.help.cmd.logs": "  logs           Olay log klasörünü ve son log dosyasını gösterir (--open ile açar)",
   "cli.help.cmd.env": "  env            Aktif LAIU_* ortam değişkenlerini listeler",
   "cli.help.cmd.install_path": "  install-path   LAIU.cmd sarmalayıcısını oluşturur ve klasörü Kullanıcı PATH'ine ekler",

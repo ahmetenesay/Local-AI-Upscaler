@@ -25,7 +25,7 @@ public static class CliRunner
         "--version", "-v", "version",
         "devices", "models", "info",
         "image", "video", "audio", "batch",
-        "telemetry", "logs", "env", "install-path"
+        "telemetry", "logs", "env", "install-path", "download-models"
     };
 
     public static bool ShouldRunCli(string[] args)
@@ -100,6 +100,7 @@ public static class CliRunner
                 "logs" => RunLogs(args),
                 "telemetry" => RunTelemetry(args),
                 "install-path" => RunInstallPath(),
+                "download-models" => await RunDownloadModelsAsync(args, quiet, cts.Token),
                 "image" => await RunImageAsync(args, quiet, cts.Token),
                 "video" => await RunVideoAsync(args, quiet, cts.Token),
                 "audio" => await RunAudioAsync(args, quiet, cts.Token),
@@ -161,6 +162,7 @@ public static class CliRunner
         Console.WriteLine(Loc.T("cli.help.cmd.devices"));
         Console.WriteLine(Loc.T("cli.help.cmd.info"));
         Console.WriteLine(Loc.T("cli.help.cmd.telemetry"));
+        Console.WriteLine(Loc.T("cli.help.cmd.download_models"));
         Console.WriteLine(Loc.T("cli.help.cmd.logs"));
         Console.WriteLine(Loc.T("cli.help.cmd.env"));
         Console.WriteLine(Loc.T("cli.help.cmd.install_path"));
@@ -353,6 +355,75 @@ public static class CliRunner
         }
         Console.WriteLine(Loc.F("cli.install.shim", shimPath));
         Console.WriteLine(Loc.T("cli.install.hint"));
+        return 0;
+    }
+
+    private const string HfModelsRepo = "chiretallyn/Local-AI-Upscaler-Models";
+
+    private static async Task<int> RunDownloadModelsAsync(string[] args, bool quiet, CancellationToken ct)
+    {
+        string targetDir = Path.Combine(AppContext.BaseDirectory, "models-onnx");
+        Directory.CreateDirectory(targetDir);
+        string? filter = GetOption(args, "--filter", "-f");
+
+        using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromMinutes(30) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("LocalAIUpscaler/1.2.0");
+
+        if (!quiet) Console.WriteLine($"[HuggingFace] {HfModelsRepo} listesi alınıyor...");
+        string apiUrl = $"https://huggingface.co/api/models/{HfModelsRepo}/tree/main";
+        string json = await http.GetStringAsync(apiUrl, ct);
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+
+        var onnxFiles = new List<(string Path, long Size)>();
+        foreach (var item in doc.RootElement.EnumerateArray())
+        {
+            if (item.TryGetProperty("path", out var pEl))
+            {
+                string p = pEl.GetString() ?? "";
+                if (!p.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.IsNullOrWhiteSpace(filter) && !p.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
+                long sz = item.TryGetProperty("size", out var sEl) ? sEl.GetInt64() : 0;
+                onnxFiles.Add((p, sz));
+            }
+        }
+
+        if (onnxFiles.Count == 0)
+        {
+            Console.WriteLine("İndirilecek uygun .onnx modeli bulunamadı.");
+            return 0;
+        }
+
+        int downloaded = 0, skipped = 0;
+        for (int i = 0; i < onnxFiles.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (relPath, size) = onnxFiles[i];
+            string fileName = Path.GetFileName(relPath);
+            string destPath = Path.Combine(targetDir, fileName);
+
+            if (File.Exists(destPath) && (size <= 0 || new FileInfo(destPath).Length == size))
+            {
+                skipped++;
+                continue;
+            }
+
+            string url = $"https://huggingface.co/{HfModelsRepo}/resolve/main/{Uri.EscapeDataString(relPath).Replace("%2F", "/")}";
+            if (!quiet) Console.WriteLine($"[{i + 1}/{onnxFiles.Count}] İndiriliyor: {fileName} ({size / 1024.0 / 1024.0:F1} MB)...");
+
+            string tmpPath = destPath + ".downloading";
+            using (var resp = await http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, ct))
+            {
+                resp.EnsureSuccessStatusCode();
+                await using var src = await resp.Content.ReadAsStreamAsync(ct);
+                await using var dst = File.Create(tmpPath);
+                await src.CopyToAsync(dst, 81920, ct);
+            }
+            if (File.Exists(destPath)) File.Delete(destPath);
+            File.Move(tmpPath, destPath);
+            downloaded++;
+        }
+
+        if (!quiet) Console.WriteLine($"✓ Tamamlandı: {downloaded} indirildi, {skipped} zaten mevcut ({targetDir}).");
         return 0;
     }
 

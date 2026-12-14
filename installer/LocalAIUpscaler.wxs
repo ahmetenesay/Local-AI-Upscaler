@@ -35,7 +35,7 @@
     </Feature>
 
     <ComponentGroup Id="PublishedFiles" Directory="INSTALLFOLDER">
-      <Files Include="..\publish\win-x64\**" />
+      <Files Include="$(var.PublishDir)\**" />
     </ComponentGroup>
 
     <Component Id="ShortcutsAndPath" Directory="INSTALLFOLDER" Guid="A7B8C9D0-1234-4567-89AB-CDEF01234567">
@@ -44,6 +44,14 @@
                 Name="Local AI Upscaler"
                 Description="Local AI Image, Video &amp; Audio Upscaler"
                 Target="[INSTALLFOLDER]LocalAIUpscaler.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon.ico" />
+      <Shortcut Id="DownloadModelsShortcut"
+                Directory="ApplicationProgramsFolder"
+                Name="Download AI Models (HuggingFace)"
+                Description="Download ONNX models from HuggingFace (chiretallyn/Local-AI-Upscaler-Models)"
+                Target="[INSTALLFOLDER]LocalAIUpscaler.exe"
+                Arguments="download-models"
                 WorkingDirectory="INSTALLFOLDER"
                 Icon="AppIcon.ico" />
       <Shortcut Id="DesktopShortcut"
