@@ -253,8 +253,14 @@ public static unsafe class AudioProcessor
 
     /// <summary>
     /// High-precision sample rate interpolation with FFmpeg libswresample (resampler=soxr, precision=28) (e.g. 48 kHz -> 96 kHz / 192 kHz).
+    /// Fully parallelized across channels and overlapped time-chunks using CpuTopologyScheduler.EngineParallelOptions.
     /// </summary>
-    public static float[][] ResampleWithSoxr(float[][] channels, int srcRate, int dstRate, double precision = 28.0)
+    public static float[][] ResampleWithSoxr(
+        float[][] channels,
+        int srcRate,
+        int dstRate,
+        double precision = 28.0,
+        Action<double>? onProgress = null)
     {
         if (srcRate == dstRate || channels.Length == 0 || channels[0].Length == 0)
             return channels;
@@ -262,68 +268,115 @@ public static unsafe class AudioProcessor
         VideoProcessor.EnsureFFmpegLoaded();
         int chCount = channels.Length;
         int inLen = channels.Min(c => c.Length);
+        double ratio = (double)dstRate / srcRate;
+        int exactTotalOut = (int)Math.Round(inLen * ratio);
+        int workers = CpuTopologyScheduler.OptimalSimdWorkers;
 
-        AVChannelLayout layout = default;
-        ffmpeg.av_channel_layout_default(&layout, chCount);
+        // For short buffers (< 2 sec), run directly without chunking overhead (still parallel per channel if >1 ch)
+        if (inLen < Math.Max(96_000, srcRate * 2) || workers <= 1)
+        {
+            var shortOut = new float[chCount][];
+            int done = 0;
+            Parallel.For(0, chCount, CpuTopologyScheduler.EngineParallelOptions, c =>
+            {
+                CpuTopologyScheduler.AllowAllCoresForCurrentThread();
+                shortOut[c] = ResampleMonoChunkWithSoxr(channels[c], 0, inLen, srcRate, dstRate, precision);
+                int d = Interlocked.Increment(ref done);
+                onProgress?.Invoke((double)d / chCount);
+            });
+            return shortOut;
+        }
+
+        // Split each channel into overlapped chunks for full P+E core saturation (seamless sinc boundaries)
+        int padIn = Math.Max(4096, srcRate / 20); // ~50 ms guard band
+        int targetChunksPerCh = Math.Max(2, (workers + chCount - 1) / chCount);
+        int chunkInLen = Math.Max(48_000, (inLen + targetChunksPerCh - 1) / targetChunksPerCh);
+        int numChunks = (inLen + chunkInLen - 1) / chunkInLen;
+        int totalJobs = chCount * numChunks;
+
+        float[][] output = new float[chCount][];
+        for (int c = 0; c < chCount; c++)
+            output[c] = new float[exactTotalOut];
+
+        int completedJobs = 0;
+        Parallel.For(0, totalJobs, CpuTopologyScheduler.EngineParallelOptions, jobIdx =>
+        {
+            CpuTopologyScheduler.AllowAllCoresForCurrentThread();
+            int c = jobIdx / numChunks;
+            int chunkIdx = jobIdx % numChunks;
+
+            int coreStart = chunkIdx * chunkInLen;
+            int coreLen = Math.Min(chunkInLen, inLen - coreStart);
+            int padLeft = Math.Min(padIn, coreStart);
+            int padRight = Math.Min(padIn, inLen - (coreStart + coreLen));
+            int extStart = coreStart - padLeft;
+            int extLen = padLeft + coreLen + padRight;
+
+            float[] resampledExt = ResampleMonoChunkWithSoxr(channels[c], extStart, extLen, srcRate, dstRate, precision);
+
+            int dstStart = (int)Math.Round(coreStart * ratio);
+            int dstEnd = (chunkIdx == numChunks - 1)
+                ? exactTotalOut
+                : Math.Min(exactTotalOut, (int)Math.Round((coreStart + coreLen) * ratio));
+            int copyLen = Math.Max(0, dstEnd - dstStart);
+            int extOffset = (int)Math.Round(padLeft * ratio);
+
+            if (extOffset + copyLen > resampledExt.Length)
+                copyLen = Math.Max(0, resampledExt.Length - extOffset);
+
+            if (copyLen > 0)
+                Array.Copy(resampledExt, extOffset, output[c], dstStart, copyLen);
+
+            int done = Interlocked.Increment(ref completedJobs);
+            onProgress?.Invoke((double)done / totalJobs);
+        });
+
+        return output;
+    }
+
+    private static float[] ResampleMonoChunkWithSoxr(
+        float[] input,
+        int offset,
+        int length,
+        int srcRate,
+        int dstRate,
+        double precision)
+    {
+        AVChannelLayout monoLayout = default;
+        ffmpeg.av_channel_layout_default(&monoLayout, 1);
 
         SwrContext* swr = CreateConfiguredSwr(
-            &layout, AVSampleFormat.AV_SAMPLE_FMT_FLTP, dstRate,
-            &layout, AVSampleFormat.AV_SAMPLE_FMT_FLTP, srcRate,
+            &monoLayout, AVSampleFormat.AV_SAMPLE_FMT_FLTP, dstRate,
+            &monoLayout, AVSampleFormat.AV_SAMPLE_FMT_FLTP, srcRate,
             useSoxr: true,
             soxrPrecision: precision);
 
         try
         {
-            int estOut = (int)Math.Ceiling((double)inLen * dstRate / srcRate) + 4096;
-            float[][] output = new float[chCount][];
-            var inPins = new GCHandle[chCount];
-            var outPins = new GCHandle[chCount];
-
-            try
+            int estOut = (int)Math.Ceiling((double)length * dstRate / srcRate) + 4096;
+            float[] outBuf = new float[estOut];
+            fixed (float* pIn = &input[offset])
+            fixed (float* pOut = outBuf)
             {
-                byte** inPtrs = stackalloc byte*[chCount];
-                byte** outPtrs = stackalloc byte*[chCount];
+                byte* inPtr = (byte*)pIn;
+                byte* outPtr = (byte*)pOut;
 
-                for (int c = 0; c < chCount; c++)
-                {
-                    output[c] = new float[estOut];
-                    inPins[c] = GCHandle.Alloc(channels[c], GCHandleType.Pinned);
-                    outPins[c] = GCHandle.Alloc(output[c], GCHandleType.Pinned);
-                    inPtrs[c] = (byte*)inPins[c].AddrOfPinnedObject();
-                    outPtrs[c] = (byte*)outPins[c].AddrOfPinnedObject();
-                }
-
-                int written = ffmpeg.swr_convert(swr, outPtrs, estOut, inPtrs, inLen);
+                int written = ffmpeg.swr_convert(swr, &outPtr, estOut, &inPtr, length);
                 CheckAv(written, "swr_convert(soxr)");
 
                 int totalWritten = written;
                 int remainingCap = estOut - totalWritten;
                 if (remainingCap > 0)
                 {
-                    byte** flushPtrs = stackalloc byte*[chCount];
-                    for (int c = 0; c < chCount; c++)
-                        flushPtrs[c] = outPtrs[c] + totalWritten * sizeof(float);
-
-                    int flushed = ffmpeg.swr_convert(swr, flushPtrs, remainingCap, null, 0);
+                    byte* flushPtr = outPtr + totalWritten * sizeof(float);
+                    int flushed = ffmpeg.swr_convert(swr, &flushPtr, remainingCap, null, 0);
                     if (flushed > 0)
                         totalWritten += flushed;
                 }
 
-                for (int c = 0; c < chCount; c++)
-                {
-                    if (output[c].Length != totalWritten)
-                        Array.Resize(ref output[c], totalWritten);
-                }
-
-                return output;
-            }
-            finally
-            {
-                for (int c = 0; c < chCount; c++)
-                {
-                    if (inPins[c].IsAllocated) inPins[c].Free();
-                    if (outPins[c].IsAllocated) outPins[c].Free();
-                }
+                if (outBuf.Length != totalWritten)
+                    Array.Resize(ref outBuf, totalWritten);
+                return outBuf;
             }
         }
         finally
@@ -727,7 +780,12 @@ public static unsafe class AudioProcessor
             progress?.Report((84.0, resampleMsg));
 
             float[][] mastered = settings.TargetSampleRate != aiSampleRate
-                ? ResampleWithSoxr(enhanced48k, aiSampleRate, settings.TargetSampleRate, settings.SoxrPrecision)
+                ? ResampleWithSoxr(
+                    enhanced48k,
+                    aiSampleRate,
+                    settings.TargetSampleRate,
+                    settings.SoxrPrecision,
+                    frac => progress?.Report((84.0 + frac * 9.0, resampleMsg)))
                 : enhanced48k;
 
             if (settings.NormalizePeak)
