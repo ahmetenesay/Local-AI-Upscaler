@@ -204,5 +204,17 @@
   "telemetry.vram": "VRAM (Local/Budget)",
   "telemetry.ram": "Uygulama RAM",
   "telemetry.cpu": "CPU Topoloji",
-  "telemetry.updated": "Son Güncelleme"
+  "telemetry.updated": "Son Güncelleme",
+
+  "notify.started.title": "Local AI Upscaler • İşlem Başladı",
+  "notify.batch_done.title": "Local AI Upscaler • Toplu İşlem Tamamlandı",
+  "notify.batch_done.msg": "Tüm dosyalar kaydedildi: {0}",
+  "notify.audio_done.title": "Local AI Upscaler • Ses İşlemi Tamamlandı",
+  "notify.image_done.title": "Local AI Upscaler • Görsel İşlemi Tamamlandı",
+  "notify.video_done.title": "Local AI Upscaler • Video İşlemi Tamamlandı",
+  "notify.saved": "Kaydedildi: {0}",
+  "notify.skipped": "Mevcut dosya korundu (atlandı).",
+  "notify.cancelled.title": "Local AI Upscaler • İşlem İptal Edildi",
+  "notify.cancelled.msg": "İşlem kullanıcı tarafından iptal edildi.",
+  "notify.failed.title": "Local AI Upscaler • İşlem Başarısız"
 }

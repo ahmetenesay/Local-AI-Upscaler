@@ -16,8 +16,7 @@
     <WixVariable Id="WixUIBannerBmp" Value="assets\banner.bmp" />
     <WixVariable Id="WixUIDialogBmp" Value="assets\dialog.bmp" />
     <WixVariable Id="WixUILicenseRtf" Value="license.rtf" />
-    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
-    <ui:WixUI Id="WixUI_InstallDir" />
+    <ui:WixUI Id="WixUI_FeatureTree" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Local AI Upscaler" />
@@ -29,16 +28,50 @@
 
     <StandardDirectory Id="DesktopFolder" />
 
-    <Feature Id="MainFeature" Title="Local AI Upscaler" Level="1">
+    <Feature Id="MainFeature"
+             Title="Local AI Upscaler (Core + LAIU CLI)"
+             Description="Core application, FFmpeg 61, DirectML/OpenVINO runtimes, 25 language packs, and System PATH entry for LAIU CLI."
+             Level="1"
+             AllowAbsent="no">
       <ComponentGroupRef Id="PublishedFiles" />
-      <ComponentRef Id="ShortcutsAndPath" />
+      <ComponentRef Id="PathAndRegistry" />
+    </Feature>
+
+    <Feature Id="StartMenuFeature"
+             Title="Start Menu Shortcuts"
+             Description="Creates Start Menu shortcuts for Local AI Upscaler and Download AI Models (HuggingFace)."
+             Level="1">
+      <ComponentRef Id="StartMenuShortcuts" />
+    </Feature>
+
+    <Feature Id="DesktopFeature"
+             Title="Desktop Shortcut"
+             Description="Creates a shortcut for Local AI Upscaler on the Desktop."
+             Level="1">
+      <ComponentRef Id="DesktopShortcutComponent" />
     </Feature>
 
     <ComponentGroup Id="PublishedFiles" Directory="INSTALLFOLDER">
       <Files Include="$(var.PublishDir)\**" />
     </ComponentGroup>
 
-    <Component Id="ShortcutsAndPath" Directory="INSTALLFOLDER" Guid="A7B8C9D0-1234-4567-89AB-CDEF01234567">
+    <Component Id="PathAndRegistry" Directory="INSTALLFOLDER" Guid="A7B8C9D0-1234-4567-89AB-CDEF01234567">
+      <Environment Id="SystemPathEnv"
+                   Name="PATH"
+                   Value="[INSTALLFOLDER]"
+                   Permanent="no"
+                   Part="last"
+                   Action="set"
+                   System="yes" />
+      <RegistryValue Root="HKLM"
+                     Key="Software\LocalAIUpscaler"
+                     Name="Installed"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Component Id="StartMenuShortcuts" Directory="INSTALLFOLDER" Guid="B8C9D0E1-2345-4567-89AB-CDEF01234568">
       <Shortcut Id="StartMenuShortcut"
                 Directory="ApplicationProgramsFolder"
                 Name="Local AI Upscaler"
@@ -54,6 +87,16 @@
                 Arguments="download-models"
                 WorkingDirectory="INSTALLFOLDER"
                 Icon="AppIcon.ico" />
+      <RemoveFolder Id="CleanStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKLM"
+                     Key="Software\LocalAIUpscaler"
+                     Name="StartMenuShortcuts"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Component Id="DesktopShortcutComponent" Directory="INSTALLFOLDER" Guid="C9D0E1F2-3456-4567-89AB-CDEF01234569">
       <Shortcut Id="DesktopShortcut"
                 Directory="DesktopFolder"
                 Name="Local AI Upscaler"
@@ -61,17 +104,9 @@
                 Target="[INSTALLFOLDER]LocalAIUpscaler.exe"
                 WorkingDirectory="INSTALLFOLDER"
                 Icon="AppIcon.ico" />
-      <RemoveFolder Id="CleanStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
-      <Environment Id="SystemPathEnv"
-                   Name="PATH"
-                   Value="[INSTALLFOLDER]"
-                   Permanent="no"
-                   Part="last"
-                   Action="set"
-                   System="yes" />
       <RegistryValue Root="HKLM"
                      Key="Software\LocalAIUpscaler"
-                     Name="Installed"
+                     Name="DesktopShortcut"
                      Type="integer"
                      Value="1"
                      KeyPath="yes" />

@@ -204,5 +204,17 @@
   "telemetry.vram": "VRAM (Local/Budget)",
   "telemetry.ram": "App RAM",
   "telemetry.cpu": "CPU Topology",
-  "telemetry.updated": "Last Updated"
+  "telemetry.updated": "Last Updated",
+
+  "notify.started.title": "Local AI Upscaler • Started",
+  "notify.batch_done.title": "Local AI Upscaler • Batch Completed",
+  "notify.batch_done.msg": "All files saved to: {0}",
+  "notify.audio_done.title": "Local AI Upscaler • Audio Completed",
+  "notify.image_done.title": "Local AI Upscaler • Image Completed",
+  "notify.video_done.title": "Local AI Upscaler • Video Completed",
+  "notify.saved": "Saved: {0}",
+  "notify.skipped": "Existing file preserved (skipped).",
+  "notify.cancelled.title": "Local AI Upscaler • Cancelled",
+  "notify.cancelled.msg": "Processing was cancelled by the user.",
+  "notify.failed.title": "Local AI Upscaler • Failed"
 }

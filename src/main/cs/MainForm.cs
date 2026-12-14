@@ -1781,7 +1781,7 @@ public sealed class MainForm : Form
             ? Path.GetFileName(_selectedBatchInputFolder ?? "")
             : Path.GetFileName(_selectedFilePath ?? "");
         _notifier.NotifyHighPriority(
-            "Local AI Upscaler • Başladı",
+            Loc.T("notify.started.title"),
             $"{selectedModel.DisplayName} ({device.Name}) — {targetLabel}",
             NotificationKind.Started);
 
@@ -1818,8 +1818,8 @@ public sealed class MainForm : Form
                 TelemetryStore.RecordBatchCompleted();
                 lastOutputTarget = _outputDirectory;
                 _notifier.NotifyHighPriority(
-                    "Local AI Upscaler • Toplu İşlem Tamamlandı",
-                    $"Tüm dosyalar kaydedildi: {_outputDirectory}",
+                    Loc.T("notify.batch_done.title"),
+                    Loc.F("notify.batch_done.msg", _outputDirectory),
                     NotificationKind.Completed,
                     lastOutputTarget);
             }
@@ -1832,8 +1832,8 @@ public sealed class MainForm : Form
                     TelemetryStore.RecordAudioCompleted(selectedModel.DisplayName, _selectedBackend, jobSw.Elapsed.TotalSeconds, _lastProcessedAudioSeconds);
                 lastOutputTarget = string.IsNullOrEmpty(savedAudio) ? _outputDirectory : savedAudio;
                 _notifier.NotifyHighPriority(
-                    "Local AI Upscaler • Ses Tamamlandı",
-                    string.IsNullOrEmpty(savedAudio) ? "Mevcut dosya korundu (atlandı)." : $"Kaydedildi: {Path.GetFileName(savedAudio)}",
+                    Loc.T("notify.audio_done.title"),
+                    string.IsNullOrEmpty(savedAudio) ? Loc.T("notify.skipped") : Loc.F("notify.saved", Path.GetFileName(savedAudio)),
                     NotificationKind.Completed,
                     lastOutputTarget);
             }
@@ -1846,8 +1846,8 @@ public sealed class MainForm : Form
                     TelemetryStore.RecordImageCompleted(selectedModel.DisplayName, _selectedBackend, jobSw.Elapsed.TotalSeconds);
                 lastOutputTarget = string.IsNullOrEmpty(savedImg) ? _outputDirectory : savedImg;
                 _notifier.NotifyHighPriority(
-                    "Local AI Upscaler • Görsel Tamamlandı",
-                    string.IsNullOrEmpty(savedImg) ? "Mevcut dosya korundu (atlandı)." : $"Kaydedildi: {Path.GetFileName(savedImg)}",
+                    Loc.T("notify.image_done.title"),
+                    string.IsNullOrEmpty(savedImg) ? Loc.T("notify.skipped") : Loc.F("notify.saved", Path.GetFileName(savedImg)),
                     NotificationKind.Completed,
                     lastOutputTarget);
             }
@@ -1861,8 +1861,8 @@ public sealed class MainForm : Form
                     TelemetryStore.RecordVideoCompleted(selectedModel.DisplayName, _selectedBackend, jobSw.Elapsed.TotalSeconds, _lastProcessedVideoFrames, isInterp);
                 lastOutputTarget = string.IsNullOrEmpty(savedVid) ? _outputDirectory : savedVid;
                 _notifier.NotifyHighPriority(
-                    "Local AI Upscaler • Video Tamamlandı",
-                    string.IsNullOrEmpty(savedVid) ? "Mevcut dosya korundu (atlandı)." : $"Kaydedildi: {Path.GetFileName(savedVid)}",
+                    Loc.T("notify.video_done.title"),
+                    string.IsNullOrEmpty(savedVid) ? Loc.T("notify.skipped") : Loc.F("notify.saved", Path.GetFileName(savedVid)),
                     NotificationKind.Completed,
                     lastOutputTarget);
             }
@@ -1876,8 +1876,8 @@ public sealed class MainForm : Form
             _progressBar.Value = 0;
             _statusLabel.Text = Loc.T("main.status.cancelled");
             _notifier.NotifyHighPriority(
-                "Local AI Upscaler • İptal Edildi",
-                "İşlem kullanıcı tarafından iptal edildi.",
+                Loc.T("notify.cancelled.title"),
+                Loc.T("notify.cancelled.msg"),
                 NotificationKind.Cancelled);
         }
         catch (Exception ex)
@@ -1887,7 +1887,7 @@ public sealed class MainForm : Form
             _progressBar.Value = 0;
             _statusLabel.Text = Loc.F("main.status.error", ex.Message);
             _notifier.NotifyHighPriority(
-                "Local AI Upscaler • İşlem Başarısız",
+                Loc.T("notify.failed.title"),
                 ex.Message,
                 NotificationKind.Failed);
             MessageBox.Show(Loc.F("dlg.processing_error.msg", ex.Message), Loc.T("dlg.processing_error.title"), MessageBoxButtons.OK, MessageBoxIcon.Error);
