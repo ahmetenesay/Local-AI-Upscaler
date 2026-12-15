@@ -963,4 +963,22 @@ public class CoreRegressionTests
         Assert.Equal(new Version(2, 0, 1), AutoUpdater.ParseTagVersion("V2.0.1-beta.1"));
         Assert.Null(AutoUpdater.ParseTagVersion("invalid-tag"));
     }
+
+    [Fact]
+    public void CliUi_RendersBarSparklineAndTelemetryCleanly()
+    {
+        string bar = CliUi.RenderBar(50.0, 20);
+        Assert.False(string.IsNullOrWhiteSpace(bar));
+        Assert.Contains("[", bar);
+        Assert.Contains("]", bar);
+
+        var (cpu, appRam, sysUsed, sysTot, sysPct) = CliUi.SampleCpuAndRam();
+        Assert.InRange(cpu, 0.0, 100.0);
+        Assert.True(appRam > 0);
+        Assert.True(sysTot >= sysUsed);
+        Assert.InRange(sysPct, 0.0, 100.0);
+
+        string spark = CliUi.RenderSparkline(new double[] { 0, 25, 50, 75, 100 });
+        Assert.Equal(5, spark.Length);
+    }
 }

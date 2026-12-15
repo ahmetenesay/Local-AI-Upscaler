@@ -33,7 +33,7 @@ public static class CliRunner
         "--version", "-v", "version",
         "devices", "models", "info",
         "image", "video", "audio", "batch",
-        "telemetry", "logs", "env", "install-path", "download-models", "update"
+        "telemetry", "monitor", "logs", "env", "install-path", "download-models", "update"
     };
 
     public static bool ShouldRunCli(string[] args)
@@ -66,9 +66,10 @@ public static class CliRunner
                     AllocConsole();
             }
 
-            Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), System.Text.Encoding.UTF8) { AutoFlush = true });
-            Console.SetError(new StreamWriter(Console.OpenStandardError(), System.Text.Encoding.UTF8) { AutoFlush = true });
-            Console.OutputEncoding = System.Text.Encoding.UTF8;
+            var noBomUtf8 = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), noBomUtf8) { AutoFlush = true });
+            Console.SetError(new StreamWriter(Console.OpenStandardError(), noBomUtf8) { AutoFlush = true });
+            Console.OutputEncoding = noBomUtf8;
         }
         catch { }
     }
@@ -115,6 +116,7 @@ public static class CliRunner
                 "env" => RunEnv(),
                 "logs" => RunLogs(args),
                 "telemetry" => RunTelemetry(args),
+                "monitor" => await CliUi.RunMonitorAsync(ResolveIntOption(args, "--interval", "-n", null, 500, 200, 5000), cts.Token),
                 "install-path" => RunInstallPath(),
                 "download-models" => await RunDownloadModelsAsync(args, quiet, cts.Token),
                 "update" => await RunUpdateAsync(args, quiet, cts.Token),
@@ -179,6 +181,7 @@ public static class CliRunner
         Console.WriteLine(Loc.T("cli.help.cmd.devices"));
         Console.WriteLine(Loc.T("cli.help.cmd.info"));
         Console.WriteLine(Loc.T("cli.help.cmd.telemetry"));
+        Console.WriteLine("  monitor        Canli CPU / RAM / dGPU / iGPU / NPU bellek izleme paneli (--interval 500)");
         Console.WriteLine(Loc.T("cli.help.cmd.download_models"));
         Console.WriteLine(Loc.T("cli.help.cmd.logs"));
         Console.WriteLine(Loc.T("cli.help.cmd.env"));
@@ -517,7 +520,14 @@ public static class CliRunner
         string targetBase = Path.Combine(Path.GetDirectoryName(resolved) ?? outDir, Path.GetFileNameWithoutExtension(resolved));
 
         using var src = new Bitmap(input);
-        using var res = upscaler.UpscaleImageTiled(src, scale, 0, 0, null, ct, isVideo: false);
+        var devicesForImgUi = new[] { device };
+        IProgress<(int currentTile, int totalTiles)>? imgProg = quiet ? null : new Progress<(int cur, int tot)>(p =>
+        {
+            double pct = p.tot > 0 ? p.cur * 100.0 / p.tot : 0;
+            CliUi.WriteProgressLine($"Image {p.cur}/{p.tot}", pct, devicesForImgUi);
+        });
+        using var res = upscaler.UpscaleImageTiled(src, scale, 0, 0, imgProg, ct, isVideo: false);
+        if (!quiet) Console.WriteLine();
         string saved = ImageProcessor.SaveWithOptions(res, targetBase, lossless, lossy, quality, preserveMeta ? input : null);
         sw.Stop();
 
@@ -576,15 +586,16 @@ public static class CliRunner
         var entry = ModelCatalog.Classify(Path.GetFileName(modelPath), modelPath);
         bool isInterp = entry.ModelType == "Frame Interpolate";
 
+        var devicesForUi = new[] { device };
         int lastPct = -1;
         var prog = new Progress<VideoProcessor.VideoProcessingProgress>(p =>
         {
             if (quiet) return;
             int pct = (int)Math.Clamp(p.Percentage, 0, 100);
-            if (pct != lastPct && (pct % 5 == 0 || pct == 100))
+            if (pct != lastPct)
             {
                 lastPct = pct;
-                Console.Write($"\r  İlerleme: {pct,3}% ({p.CurrentFrame}/{p.TotalFrames})   ");
+                CliUi.WriteProgressLine($"Video {p.CurrentFrame}/{p.TotalFrames}", pct, devicesForUi);
             }
         });
 
@@ -642,15 +653,16 @@ public static class CliRunner
 
         var sw = Stopwatch.StartNew();
         if (!quiet) Console.WriteLine($"[Ses] Model: {Path.GetFileName(modelPath)} | Hedef: {sr} Hz • {bits}-bit • {format}");
+        var devicesForAudioUi = new[] { device };
         int lastPct = -1;
         var prog = new Progress<(double percent, string status)>(p =>
         {
             if (quiet) return;
             int pct = (int)Math.Clamp(p.percent, 0, 100);
-            if (pct != lastPct && (pct % 10 == 0 || pct == 100))
+            if (pct != lastPct)
             {
                 lastPct = pct;
-                Console.Write($"\r  İlerleme: {pct,3}% — {p.status}   ");
+                CliUi.WriteProgressLine("Audio AI", p.percent, devicesForAudioUi);
             }
         });
 
