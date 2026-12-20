@@ -419,8 +419,8 @@ public static class CliRunner
 
     private const string HfModelsRepo = "chiretallyn/Local-AI-Upscaler-Models";
     private const string HfBinariesArchiveName = "laiu_binaries.tar.zst";
-    private const long MaxBinariesArchiveExpandedBytes = 2L * 1024 * 1024 * 1024; // 2 GB decompression bomb ceiling
-    private const long MaxSingleDllBytes = 512L * 1024 * 1024;
+    private const long MaxBinariesArchiveExpandedBytes = 16L * 1024 * 1024 * 1024; // 16 GB decompression ceiling (CUDA/TensorRT/FFmpeg DLLs)
+    private const long MaxSingleDllBytes = 2L * 1024 * 1024 * 1024;
 
     private static string ResolveWritableStorageDir(string preferredDir, string localAppDataSubdir, bool quiet)
     {
