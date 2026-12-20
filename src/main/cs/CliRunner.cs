@@ -336,7 +336,10 @@ public static class CliRunner
         string[] keys =
         {
             "LAIU_MODEL", "LAIU_DEVICE", "LAIU_BACKEND", "LAIU_OUTPUT",
-            "LAIU_SCALE", "LAIU_AUDIO_SR", "LAIU_AUDIO_BITS", "LAIU_AUDIO_FMT",
+            "LAIU_SCALE", "LAIU_ALPHA_CUTOUT", "LAIU_MATTING_BLEED", "LAIU_PNG_MODE",
+            "LAIU_NO_TILE", "LAIU_NO_AI_ALPHA", "LAIU_NO_SUFFIX",
+            "LAIU_AUDIO_SR", "LAIU_AUDIO_BITS", "LAIU_AUDIO_FMT",
+            "LAIU_AUDIO_HF_BLEND", "LAIU_AUDIO_NO_NORMALIZE",
             "LAIU_SKIP_EXISTING", "LAIU_AUTO_RENAME", "LAIU_NO_META",
             "LAIU_QUIET", "LAIU_CLI"
         };
@@ -804,7 +807,8 @@ public static class CliRunner
             : ResolveIntOption(args, "--scale", "-s", "LAIU_SCALE", 4, 1, 8);
         bool skipExisting = ResolveBool(args, "--skip-existing", "LAIU_SKIP_EXISTING");
         bool autoRename = ResolveBool(args, "--auto-rename", "LAIU_AUTO_RENAME");
-        bool preserveMeta = !ResolveBool(args, "--no-meta", "LAIU_NO_META");
+        ApplyAdvancedRuntimeOptions(args);
+        bool preserveMeta = AdvancedOptionsForm.PreserveMetadata;
         bool lossy = HasFlag(args, "--lossy");
         bool lossless = !lossy;
         int quality = ResolveIntOption(args, "--quality", "-q", null, 90, 1, 100);
@@ -817,7 +821,7 @@ public static class CliRunner
         if (!quiet) Console.WriteLine($"[Görsel] Model yükleniyor: {Path.GetFileName(modelPath)} ({backend} / {device.Name})");
         upscaler.LoadModel(device, modelPath, backend);
 
-        string outBase = Path.Combine(outDir, $"{Path.GetFileNameWithoutExtension(input)}_upscaled_{scale}x");
+        string outBase = AppSettingsStore.BuildOutputBasePath(input, outDir, $"upscaled_{scale}x", AdvancedOptionsForm.AppendUpscaledSuffix);
         string probeExt = format == "auto" ? (lossy ? ".jpg" : ".png") : (format == "jpg" ? ".jpg" : $".{format}");
         string resolved = AppSettingsStore.ResolveOutputConflict(outBase + probeExt, skipExisting, autoRename, out bool skipped);
         if (skipped)
@@ -861,21 +865,13 @@ public static class CliRunner
         int scale = ResolveIntOption(args, "--scale", "-s", "LAIU_SCALE", 2, 1, 8);
         bool skipExisting = ResolveBool(args, "--skip-existing", "LAIU_SKIP_EXISTING");
         bool autoRename = ResolveBool(args, "--auto-rename", "LAIU_AUTO_RENAME");
+        ApplyAdvancedRuntimeOptions(args);
 
-        string codec = GetOption(args, "--codec") ?? "libx265";
-        string container = (GetOption(args, "--container") ?? "mp4").TrimStart('.').ToLowerInvariant();
-        int crf = ResolveIntOption(args, "--crf", null, null, 18, 0, 51);
-        string pixFmt = GetOption(args, "--pix-fmt") ?? "yuv420p10le";
+        var encSettings = ResolveVideoEncoderSettings(args);
+        string container = encSettings.ContainerFormat;
 
-        var encSettings = VideoProcessor.EncoderSettings.HighQuality with
-        {
-            CodecName = codec,
-            ContainerFormat = container,
-            Crf = crf,
-            PixelFormat = pixFmt
-        };
-
-        string outPath = Path.Combine(outDir, $"{Path.GetFileNameWithoutExtension(input)}_upscaled_{scale}x.{container}");
+        string outBase = AppSettingsStore.BuildOutputBasePath(input, outDir, $"upscaled_{scale}x", AdvancedOptionsForm.AppendUpscaledSuffix);
+        string outPath = $"{outBase}.{container}";
         outPath = AppSettingsStore.ResolveOutputConflict(outPath, skipExisting, autoRename, out bool skipped);
         if (skipped)
         {
@@ -930,13 +926,13 @@ public static class CliRunner
         string modelPath = ResolveModelPath(args, expectAudio: true);
         var device = ResolveDevice(args);
         string backend = ResolveBackend(args);
-        int sr = ResolveIntOption(args, "--sr", null, "LAIU_AUDIO_SR", 96000, 48000, 192000);
-        int bits = ResolveIntOption(args, "--bits", null, "LAIU_AUDIO_BITS", 24, 16, 32);
-        string format = (GetOption(args, "--format") ?? Environment.GetEnvironmentVariable("LAIU_AUDIO_FMT") ?? "flac").ToLowerInvariant();
-        bool useSoxr = !HasFlag(args, "--no-soxr");
         bool skipExisting = ResolveBool(args, "--skip-existing", "LAIU_SKIP_EXISTING");
         bool autoRename = ResolveBool(args, "--auto-rename", "LAIU_AUTO_RENAME");
-        bool preserveMeta = !ResolveBool(args, "--no-meta", "LAIU_NO_META");
+        ApplyAdvancedRuntimeOptions(args);
+        var settings = ResolveAudioSettings(args);
+        int sr = settings.TargetSampleRate;
+        int bits = settings.BitDepth;
+        string format = settings.OutputFormat;
 
         string ext = format switch
         {
@@ -944,7 +940,8 @@ public static class CliRunner
             "alac" or "aac" => ".m4a",
             _ => $".{format}"
         };
-        string outPath = Path.Combine(outDir, $"{Path.GetFileNameWithoutExtension(input)}_ai_{sr / 1000}k{ext}");
+        string outBase = AppSettingsStore.BuildOutputBasePath(input, outDir, $"ai_{sr / 1000}k", AdvancedOptionsForm.AppendUpscaledSuffix);
+        string outPath = $"{outBase}{ext}";
         outPath = AppSettingsStore.ResolveOutputConflict(outPath, skipExisting, autoRename, out bool skipped);
         if (skipped)
         {
@@ -953,15 +950,8 @@ public static class CliRunner
             return 0;
         }
 
-        var settings = new AudioProcessingSettings(
-            TargetSampleRate: sr,
-            BitDepth: bits,
-            OutputFormat: format,
-            UseLibSoxr: useSoxr,
-            SoxrPrecision: useSoxr ? 28.0 : 20.0);
-
         var sw = Stopwatch.StartNew();
-        if (!quiet) Console.WriteLine($"[Ses] Model: {Path.GetFileName(modelPath)} | Hedef: {sr} Hz • {bits}-bit • {format}");
+        if (!quiet) Console.WriteLine($"[Ses] Model: {Path.GetFileName(modelPath)} | Hedef: {sr} Hz • {bits}-bit • {format} • HF={settings.HighFreqBlend:P0}");
         var devicesForAudioUi = new[] { device };
         int lastPct = -1;
         var prog = new Progress<(double percent, string status)>(p =>
@@ -1029,6 +1019,133 @@ public static class CliRunner
     }
 
     // ==================== HELPER PARSERS ====================
+
+    public static void ApplyAdvancedRuntimeOptions(string[] args)
+    {
+        AdvancedOptionsForm.TileProcessing = !ResolveBool(args, "--no-tile", "LAIU_NO_TILE");
+        AdvancedOptionsForm.AiAlphaUpscale = !ResolveBool(args, "--no-ai-alpha", "LAIU_NO_AI_ALPHA");
+        AdvancedOptionsForm.AppendUpscaledSuffix = !ResolveBool(args, "--no-suffix", "LAIU_NO_SUFFIX");
+        AdvancedOptionsForm.PreserveMetadata = !ResolveBool(args, "--no-meta", "LAIU_NO_META");
+
+        string? cutoutRaw = (GetOption(args, "--alpha-cutout") ?? Environment.GetEnvironmentVariable("LAIU_ALPHA_CUTOUT"))?.Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(cutoutRaw))
+        {
+            AdvancedOptionsForm.AlphaCutoutMode = cutoutRaw switch
+            {
+                "off" or "0" or "false" or "none" => 0,
+                "force" or "2" => 2,
+                _ => 1 // auto
+            };
+        }
+
+        if (GetOption(args, "--matting-bleed") != null || Environment.GetEnvironmentVariable("LAIU_MATTING_BLEED") != null)
+            AdvancedOptionsForm.MattingBleedThresholdPercent = ResolveIntOption(args, "--matting-bleed", null, "LAIU_MATTING_BLEED", 30, 0, 100);
+
+        string? pngRaw = (GetOption(args, "--png-mode") ?? Environment.GetEnvironmentVariable("LAIU_PNG_MODE"))?.Trim().ToLowerInvariant();
+        if (!string.IsNullOrEmpty(pngRaw))
+        {
+            ImageProcessor.PngMode = pngRaw switch
+            {
+                "fast" or "0" => PngCompressionMode.Fast,
+                "max" or "maximum" or "2" => PngCompressionMode.Maximum,
+                _ => PngCompressionMode.Balanced
+            };
+        }
+    }
+
+    public static VideoProcessor.EncoderSettings ResolveVideoEncoderSettings(string[] args)
+    {
+        string codec = VideoProcessor.ResolveEncoderName(GetOption(args, "--codec") ?? "libx265");
+        string container = (GetOption(args, "--container") ?? "mp4").TrimStart('.').ToLowerInvariant();
+        int crf = ResolveIntOption(args, "--crf", null, null, 18, 0, 51);
+        int? crfMax = ResolveNullableIntOption(args, "--crf-max", 0, 51);
+        string pixFmt = GetOption(args, "--pix-fmt") ?? "yuv420p10le";
+
+        var preset = FFMediaToolkit.Encoding.EncoderPreset.Slow;
+        string? presetRaw = GetOption(args, "--preset");
+        if (!string.IsNullOrWhiteSpace(presetRaw) && Enum.TryParse<FFMediaToolkit.Encoding.EncoderPreset>(presetRaw, ignoreCase: true, out var parsedPreset))
+            preset = parsedPreset;
+
+        int bitrate = ParseBitrateBps(GetOption(args, "--bitrate"));
+        int gop = ResolveIntOption(args, "--gop", null, null, 250, 1, 10000);
+        int? bframes = ResolveNullableIntOption(args, "--bframes", 0, 16);
+        string tune = GetOption(args, "--tune") ?? string.Empty;
+        string profile = GetOption(args, "--profile") ?? string.Empty;
+        string level = GetOption(args, "--level") ?? string.Empty;
+        int? minQp = ResolveNullableIntOption(args, "--min-qp", 0, 51);
+        int? maxQp = ResolveNullableIntOption(args, "--max-qp", 0, 51);
+        int? qp = ResolveNullableIntOption(args, "--qp", 0, 51);
+        int? sceneCut = ResolveNullableIntOption(args, "--scene-cut", 0, 255);
+        int? refs = ResolveNullableIntOption(args, "--refs", 1, 64);
+
+        return VideoProcessor.EncoderSettings.HighQuality with
+        {
+            CodecName = codec,
+            ContainerFormat = container,
+            Crf = crf,
+            CrfMax = crfMax,
+            Bitrate = bitrate,
+            Preset = preset,
+            PixelFormat = pixFmt,
+            GopSize = gop,
+            MaxBFrames = bframes ?? VideoProcessor.EncoderSettings.HighQuality.MaxBFrames,
+            Tune = tune,
+            Profile = profile,
+            Level = level,
+            MinQp = minQp,
+            MaxQp = maxQp,
+            Qp = qp,
+            SceneDetection = sceneCut ?? VideoProcessor.EncoderSettings.HighQuality.SceneDetection,
+            ReferenceFrames = refs ?? VideoProcessor.EncoderSettings.HighQuality.ReferenceFrames
+        };
+    }
+
+    public static AudioProcessingSettings ResolveAudioSettings(string[] args)
+    {
+        int sr = ResolveIntOption(args, "--sr", null, "LAIU_AUDIO_SR", 96000, 48000, 192000);
+        int bits = ResolveIntOption(args, "--bits", null, "LAIU_AUDIO_BITS", 24, 16, 32);
+        string format = (GetOption(args, "--format") ?? Environment.GetEnvironmentVariable("LAIU_AUDIO_FMT") ?? "flac").ToLowerInvariant();
+        bool useSoxr = !HasFlag(args, "--no-soxr");
+        float hfBlend = ResolveFloatOption(args, "--hf-blend", "LAIU_AUDIO_HF_BLEND", 1.0f, 0.0f, 1.0f);
+        bool normalizePeak = !ResolveBool(args, "--no-normalize", "LAIU_AUDIO_NO_NORMALIZE");
+
+        return new AudioProcessingSettings(
+            TargetSampleRate: sr,
+            BitDepth: bits,
+            OutputFormat: format,
+            UseLibSoxr: useSoxr,
+            SoxrPrecision: useSoxr ? 28.0 : 20.0,
+            HighFreqBlend: hfBlend,
+            NormalizePeak: normalizePeak);
+    }
+
+    private static int? ResolveNullableIntOption(string[] args, string flag, int min, int max)
+    {
+        string? raw = GetOption(args, flag);
+        return int.TryParse(raw, out int v) ? Math.Clamp(v, min, max) : null;
+    }
+
+    private static float ResolveFloatOption(string[] args, string flag, string? envKey, float fallback, float min, float max)
+    {
+        string? raw = GetOption(args, flag);
+        if (string.IsNullOrWhiteSpace(raw) && !string.IsNullOrEmpty(envKey))
+            raw = Environment.GetEnvironmentVariable(envKey);
+        return float.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float v)
+            ? Math.Clamp(v, min, max)
+            : fallback;
+    }
+
+    private static int ParseBitrateBps(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return 0;
+        string s = raw.Trim().ToLowerInvariant();
+        long mult = 1;
+        if (s.EndsWith("m")) { mult = 1_000_000; s = s[..^1]; }
+        else if (s.EndsWith("k")) { mult = 1_000; s = s[..^1]; }
+        return double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double val) && val > 0
+            ? (int)Math.Clamp(val * mult, 0, 200_000_000)
+            : 0;
+    }
 
     private static List<(string File, string Path, ModelItem Entry)> DiscoverModels()
     {

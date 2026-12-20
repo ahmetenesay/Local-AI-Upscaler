@@ -584,17 +584,17 @@ public sealed class AdvancedOptionsForm : Form
     private static bool s_releaseMemoryAfterFinish = true;
     private static int s_postCompletionPowerAction;
 
-    public static bool LosslessCompression => s_losslessCompression;
-    public static bool TileProcessing => s_tileProcessing;
-    public static bool LossyCompression => s_lossyCompression;
-    public static bool AiAlphaUpscale => s_aiAlphaUpscale;
-    public static int AlphaCutoutMode => s_alphaCutoutMode;
-    public static int MattingBleedThresholdPercent => s_mattingBleedThresholdPercent;
-    public static int LossyQuality => s_lossyQuality;
-    public static bool AppendUpscaledSuffix => s_appendUpscaledSuffix;
+    public static bool LosslessCompression { get => s_losslessCompression; set => s_losslessCompression = value; }
+    public static bool TileProcessing { get => s_tileProcessing; set => s_tileProcessing = value; }
+    public static bool LossyCompression { get => s_lossyCompression; set => s_lossyCompression = value; }
+    public static bool AiAlphaUpscale { get => s_aiAlphaUpscale; set => s_aiAlphaUpscale = value; }
+    public static int AlphaCutoutMode { get => s_alphaCutoutMode; set => s_alphaCutoutMode = Math.Clamp(value, 0, 2); }
+    public static int MattingBleedThresholdPercent { get => s_mattingBleedThresholdPercent; set => s_mattingBleedThresholdPercent = Math.Clamp(value, 0, 100); }
+    public static int LossyQuality { get => s_lossyQuality; set => s_lossyQuality = Math.Clamp(value, 1, 100); }
+    public static bool AppendUpscaledSuffix { get => s_appendUpscaledSuffix; set => s_appendUpscaledSuffix = value; }
     public static bool SkipExistingFiles { get => s_skipExistingFiles; set => s_skipExistingFiles = value; }
-    public static bool AutoRenameOnConflict => s_autoRenameOnConflict;
-    public static bool PreserveMetadata => s_preserveMetadata;
+    public static bool AutoRenameOnConflict { get => s_autoRenameOnConflict; set => s_autoRenameOnConflict = value; }
+    public static bool PreserveMetadata { get => s_preserveMetadata; set => s_preserveMetadata = value; }
     public static bool OpenOutputOnFinish => s_openOutputOnFinish;
     public static bool ReleaseMemoryAfterFinish => s_releaseMemoryAfterFinish;
     public static int PostCompletionPowerAction => s_postCompletionPowerAction;

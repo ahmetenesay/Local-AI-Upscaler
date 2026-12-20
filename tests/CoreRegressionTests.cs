@@ -1169,4 +1169,77 @@ public class CoreRegressionTests
             try { Directory.Delete(tmpDir, true); } catch { }
         }
     }
+
+    [Fact]
+    public void CliRunner_ParsesAllEngineAdvancedOptions()
+    {
+        bool prevTile = AdvancedOptionsForm.TileProcessing;
+        bool prevAiAlpha = AdvancedOptionsForm.AiAlphaUpscale;
+        bool prevSuffix = AdvancedOptionsForm.AppendUpscaledSuffix;
+        bool prevMeta = AdvancedOptionsForm.PreserveMetadata;
+        int prevCutout = AdvancedOptionsForm.AlphaCutoutMode;
+        int prevBleed = AdvancedOptionsForm.MattingBleedThresholdPercent;
+        var prevPng = ImageProcessor.PngMode;
+        try
+        {
+            CliRunner.ApplyAdvancedRuntimeOptions(new[]
+            {
+                "--no-tile", "--no-ai-alpha", "--no-suffix", "--no-meta",
+                "--alpha-cutout", "force", "--matting-bleed", "45", "--png-mode", "maximum"
+            });
+
+            Assert.False(AdvancedOptionsForm.TileProcessing);
+            Assert.False(AdvancedOptionsForm.AiAlphaUpscale);
+            Assert.False(AdvancedOptionsForm.AppendUpscaledSuffix);
+            Assert.False(AdvancedOptionsForm.PreserveMetadata);
+            Assert.Equal(2, AdvancedOptionsForm.AlphaCutoutMode);
+            Assert.Equal(45, AdvancedOptionsForm.MattingBleedThresholdPercent);
+            Assert.Equal(PngCompressionMode.Maximum, ImageProcessor.PngMode);
+
+            var vid = CliRunner.ResolveVideoEncoderSettings(new[]
+            {
+                "--codec", "hevc_nvenc", "--container", "mkv", "--crf", "16", "--crf-max", "24",
+                "--preset", "Fast", "--bitrate", "18.5M", "--pix-fmt", "p010le",
+                "--gop", "120", "--bframes", "3", "--tune", "hq", "--profile", "main10",
+                "--level", "5.1", "--min-qp", "10", "--max-qp", "30", "--scene-cut", "50", "--refs", "4"
+            });
+            Assert.Equal("hevc_nvenc", vid.CodecName);
+            Assert.Equal("mkv", vid.ContainerFormat);
+            Assert.Equal(16, vid.Crf);
+            Assert.Equal(24, vid.CrfMax);
+            Assert.Equal(FFMediaToolkit.Encoding.EncoderPreset.Fast, vid.Preset);
+            Assert.Equal(18_500_000, vid.Bitrate);
+            Assert.Equal("p010le", vid.PixelFormat);
+            Assert.Equal(120, vid.GopSize);
+            Assert.Equal(3, vid.MaxBFrames);
+            Assert.Equal("hq", vid.Tune);
+            Assert.Equal("main10", vid.Profile);
+            Assert.Equal("5.1", vid.Level);
+            Assert.Equal(10, vid.MinQp);
+            Assert.Equal(30, vid.MaxQp);
+            Assert.Equal(50, vid.SceneDetection);
+            Assert.Equal(4, vid.ReferenceFrames);
+
+            var aud = CliRunner.ResolveAudioSettings(new[]
+            {
+                "--sr", "192000", "--bits", "28", "--format", "wavpack", "--no-soxr", "--hf-blend", "0.65", "--no-normalize"
+            });
+            Assert.Equal(192000, aud.TargetSampleRate);
+            Assert.Equal(28, aud.BitDepth);
+            Assert.Equal("wavpack", aud.OutputFormat);
+            Assert.False(aud.UseLibSoxr);
+            Assert.InRange(aud.HighFreqBlend, 0.64f, 0.66f);
+            Assert.False(aud.NormalizePeak);
+        }
+        finally
+        {
+            AdvancedOptionsForm.TileProcessing = prevTile;
+            AdvancedOptionsForm.AiAlphaUpscale = prevAiAlpha;
+            AdvancedOptionsForm.AppendUpscaledSuffix = prevSuffix;
+            AdvancedOptionsForm.PreserveMetadata = prevMeta;
+            AdvancedOptionsForm.AlphaCutoutMode = prevCutout;
+            AdvancedOptionsForm.MattingBleedThresholdPercent = prevBleed;
+            ImageProcessor.PngMode = prevPng;
+        }
+    }
 }
