@@ -3018,26 +3018,355 @@ public static class ModelEngine
             }
         });
 
-        // 2) Foreground Color Estimation (multi-pass boundary color decontamination):
-        // Identify clean interior foreground donors (high matte alpha & not outer rim) and propagate
-        // true interior colors smoothly across the boundary band to remove magenta/navy halo bleed
-        // without eroding or sawing the silhouette.
+        // 2) Decide Smooth vs Cutout Binary Alpha output FIRST so Foreground Color Estimation
+        //    knows the exact final opaque silhouette and never leaves raw black background pixels on the rim.
+        bool useCutout = alphaCutoutMode == 2 || (alphaCutoutMode == 1 && !srcHasSemi);
+        byte[] finalAlpha = new byte[count];
+        bool[] isExterior = new bool[count];
+
+        if (useCutout)
+        {
+            // Morphological outside-in border BFS flood-fill ("en dıştan en içeri tarama + aralık genişliği sızma eşiği"):
+            // - bleedThresholdPercent (0..100%): controls how narrow an opening the exterior flood-fill can squeeze through.
+            //   * 100% -> sealRadius = 0 px (can pass through even a 1px open gap, but STILL NEVER enters a completely closed interior cavity).
+            //   * 0%   -> sealRadius = maxSealRadius (blocks narrow gaps/cracks up to 2*maxSealRadius px wide).
+            // - Uses 8-connected (Chebyshev) morphological closing + strict low-alpha peel so sharp concave V-notches
+            //   (e.g. apple stem shoulder, arrow feathers) are NOT bridged with black background triangles.
+            int bleedPct = Math.Clamp(bleedThresholdPercent, 0, 100);
+            bool[] isBg = new bool[count];
+            for (int i = 0; i < count; i++)
+                isBg[i] = alpha[i] < 0.52f || (srcHasAlphaFmt && srcAlpha[i] == 0);
+
+            int minDim = Math.Min(w, h);
+            int maxSealRadius = Math.Clamp((int)MathF.Round(minDim * 0.014f), 4, 24);
+            int sealRadius = (int)MathF.Round((100 - bleedPct) / 100f * maxSealRadius);
+
+            int[] queue = new int[count];
+
+            if (sealRadius <= 0)
+            {
+                int qHead = 0, qTail = 0;
+                void TrySeedDirect(int idx)
+                {
+                    if (!isExterior[idx] && isBg[idx])
+                    {
+                        isExterior[idx] = true;
+                        queue[qTail++] = idx;
+                    }
+                }
+
+                for (int x = 0; x < w; x++)
+                {
+                    TrySeedDirect(x);
+                    TrySeedDirect((h - 1) * w + x);
+                }
+                for (int y = 1; y < h - 1; y++)
+                {
+                    TrySeedDirect(y * w);
+                    TrySeedDirect(y * w + (w - 1));
+                }
+
+                while (qHead < qTail)
+                {
+                    int cur = queue[qHead++];
+                    int cx = cur % w;
+                    int cy = cur / w;
+                    if (cx > 0) TrySeedDirect(cur - 1);
+                    if (cx + 1 < w) TrySeedDirect(cur + 1);
+                    if (cy > 0) TrySeedDirect(cur - w);
+                    if (cy + 1 < h) TrySeedDirect(cur + w);
+                }
+            }
+            else
+            {
+                // Step A: Multi-source 8-connected BFS distance from foreground up to sealRadius
+                short[] distToFg = new short[count];
+                Array.Fill(distToFg, short.MaxValue);
+                int qHead = 0, qTail = 0;
+
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int idx = row + x;
+                        if (isBg[idx]) continue;
+                        distToFg[idx] = 0;
+                        bool touchesBg = (x > 0 && isBg[idx - 1])
+                                      || (x + 1 < w && isBg[idx + 1])
+                                      || (y > 0 && isBg[idx - w])
+                                      || (y + 1 < h && isBg[idx + w]);
+                        if (touchesBg)
+                            queue[qTail++] = idx;
+                    }
+                }
+
+                while (qHead < qTail)
+                {
+                    int cur = queue[qHead++];
+                    short nextDist = (short)(distToFg[cur] + 1);
+                    if (nextDist > sealRadius) continue;
+
+                    int cx = cur % w;
+                    int cy = cur / w;
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        int ny = cy + dy;
+                        if (ny < 0 || ny >= h) continue;
+                        int nRow = ny * w;
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            if (dx == 0 && dy == 0) continue;
+                            int nx = cx + dx;
+                            if (nx < 0 || nx >= w) continue;
+                            int nIdx = nRow + nx;
+                            if (distToFg[nIdx] > nextDist)
+                            {
+                                distToFg[nIdx] = nextDist;
+                                queue[qTail++] = nIdx;
+                            }
+                        }
+                    }
+                }
+
+                // Step B: Outside-in border BFS through wide-enough background core (distToFg > sealRadius)
+                qHead = 0;
+                qTail = 0;
+                void TrySeedCore(int idx)
+                {
+                    if (!isExterior[idx] && isBg[idx] && distToFg[idx] > sealRadius)
+                    {
+                        isExterior[idx] = true;
+                        queue[qTail++] = idx;
+                    }
+                }
+
+                for (int x = 0; x < w; x++)
+                {
+                    TrySeedCore(x);
+                    TrySeedCore((h - 1) * w + x);
+                }
+                for (int y = 1; y < h - 1; y++)
+                {
+                    TrySeedCore(y * w);
+                    TrySeedCore(y * w + (w - 1));
+                }
+
+                while (qHead < qTail)
+                {
+                    int cur = queue[qHead++];
+                    int cx = cur % w;
+                    int cy = cur / w;
+                    if (cx > 0) TrySeedCore(cur - 1);
+                    if (cx + 1 < w) TrySeedCore(cur + 1);
+                    if (cy > 0) TrySeedCore(cur - w);
+                    if (cy + 1 < h) TrySeedCore(cur + w);
+                }
+
+                // Step C: Restore crisp outer silhouette by expanding flooded core back by sealRadius (8-connected)
+                short[] expandDist = distToFg;
+                Array.Fill(expandDist, short.MaxValue);
+                qHead = 0;
+                qTail = 0;
+
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int idx = row + x;
+                        if (!isExterior[idx]) continue;
+                        expandDist[idx] = 0;
+                        bool touchesUnfloodedBg = (x > 0 && isBg[idx - 1] && !isExterior[idx - 1])
+                                               || (x + 1 < w && isBg[idx + 1] && !isExterior[idx + 1])
+                                               || (y > 0 && isBg[idx - w] && !isExterior[idx - w])
+                                               || (y + 1 < h && isBg[idx + w] && !isExterior[idx + w]);
+                        if (touchesUnfloodedBg)
+                            queue[qTail++] = idx;
+                    }
+                }
+
+                while (qHead < qTail)
+                {
+                    int cur = queue[qHead++];
+                    short nextStep = (short)(expandDist[cur] + 1);
+                    if (nextStep > sealRadius) continue;
+
+                    int cx = cur % w;
+                    int cy = cur / w;
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        int ny = cy + dy;
+                        if (ny < 0 || ny >= h) continue;
+                        int nRow = ny * w;
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            if (dx == 0 && dy == 0) continue;
+                            int nx = cx + dx;
+                            if (nx < 0 || nx >= w) continue;
+                            int nIdx = nRow + nx;
+                            if (isBg[nIdx] && !isExterior[nIdx])
+                            {
+                                isExterior[nIdx] = true;
+                                expandDist[nIdx] = nextStep;
+                                queue[qTail++] = nIdx;
+                            }
+                        }
+                    }
+                }
+
+                // Step D: Peel open concave V-notch corners that are strictly zero-confidence background (alpha < 0.08)
+                // and directly connected to exterior (prevents black triangles at stem/feather joints without opening sealed gaps)
+                qHead = 0;
+                qTail = 0;
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int idx = row + x;
+                        if (isExterior[idx] || alpha[idx] >= 0.08f) continue;
+                        bool adjExt = (x > 0 && isExterior[idx - 1])
+                                   || (x + 1 < w && isExterior[idx + 1])
+                                   || (y > 0 && isExterior[idx - w])
+                                   || (y + 1 < h && isExterior[idx + w]);
+                        if (adjExt)
+                        {
+                            isExterior[idx] = true;
+                            queue[qTail++] = idx;
+                        }
+                    }
+                }
+                while (qHead < qTail)
+                {
+                    int cur = queue[qHead++];
+                    int cx = cur % w;
+                    int cy = cur / w;
+                    if (cx > 0 && !isExterior[cur - 1] && alpha[cur - 1] < 0.08f) { isExterior[cur - 1] = true; queue[qTail++] = cur - 1; }
+                    if (cx + 1 < w && !isExterior[cur + 1] && alpha[cur + 1] < 0.08f) { isExterior[cur + 1] = true; queue[qTail++] = cur + 1; }
+                    if (cy > 0 && !isExterior[cur - w] && alpha[cur - w] < 0.08f) { isExterior[cur - w] = true; queue[qTail++] = cur - w; }
+                    if (cy + 1 < h && !isExterior[cur + w] && alpha[cur + w] < 0.08f) { isExterior[cur + w] = true; queue[qTail++] = cur + w; }
+                }
+            }
+
+            // Exterior = 0, entire interior = solid 255
+            for (int i = 0; i < count; i++)
+                finalAlpha[i] = isExterior[i] ? (byte)0 : (byte)255;
+
+            // Remove stray disconnected exterior noise islands (e.g. 2-24px dark speckles around feathers/crystals)
+            if (w >= 16 && h >= 16)
+            {
+                int[] visited = new int[count];
+                var compPixels = new List<int>(256);
+                int minIslandSize = Math.Clamp(count / 4096, 4, 48);
+                int compId = 0;
+
+                for (int i = 0; i < count; i++)
+                {
+                    if (finalAlpha[i] == 0 || visited[i] != 0) continue;
+                    compId++;
+                    compPixels.Clear();
+                    int qh = 0, qt = 0;
+                    visited[i] = compId;
+                    queue[qt++] = i;
+                    compPixels.Add(i);
+
+                    while (qh < qt)
+                    {
+                        int cur = queue[qh++];
+                        int cx = cur % w;
+                        int cy = cur / w;
+                        if (cx > 0 && finalAlpha[cur - 1] != 0 && visited[cur - 1] == 0) { visited[cur - 1] = compId; queue[qt++] = cur - 1; compPixels.Add(cur - 1); }
+                        if (cx + 1 < w && finalAlpha[cur + 1] != 0 && visited[cur + 1] == 0) { visited[cur + 1] = compId; queue[qt++] = cur + 1; compPixels.Add(cur + 1); }
+                        if (cy > 0 && finalAlpha[cur - w] != 0 && visited[cur - w] == 0) { visited[cur - w] = compId; queue[qt++] = cur - w; compPixels.Add(cur - w); }
+                        if (cy + 1 < h && finalAlpha[cur + w] != 0 && visited[cur + w] == 0) { visited[cur + w] = compId; queue[qt++] = cur + w; compPixels.Add(cur + w); }
+                    }
+
+                    if (compPixels.Count <= minIslandSize)
+                    {
+                        foreach (int px in compPixels)
+                        {
+                            finalAlpha[px] = 0;
+                            isExterior[px] = true;
+                        }
+                    }
+                }
+            }
+
+            // Smooth 1px jagged exterior teeth/spurs without punching interior holes
+            if (w >= 3 && h >= 3)
+            {
+                byte[] snap = (byte[])finalAlpha.Clone();
+                Parallel.For(1, h - 1, y =>
+                {
+                    int row = y * w;
+                    int up = row - w;
+                    int dn = row + w;
+                    for (int x = 1; x < w - 1; x++)
+                    {
+                        int idx = row + x;
+                        if (snap[idx] == 0) continue;
+                        int n4 = (snap[up + x] != 0 ? 1 : 0) + (snap[dn + x] != 0 ? 1 : 0)
+                               + (snap[idx - 1] != 0 ? 1 : 0) + (snap[idx + 1] != 0 ? 1 : 0);
+                        int n8 = n4
+                               + (snap[up + x - 1] != 0 ? 1 : 0) + (snap[up + x + 1] != 0 ? 1 : 0)
+                               + (snap[dn + x - 1] != 0 ? 1 : 0) + (snap[dn + x + 1] != 0 ? 1 : 0);
+                        if (n4 <= 1 || n8 <= 2)
+                        {
+                            finalAlpha[idx] = 0;
+                            isExterior[idx] = true;
+                        }
+                    }
+                });
+            }
+        }
+        else
+        {
+            for (int i = 0; i < count; i++)
+            {
+                int a8 = (int)MathF.Round(alpha[i] * 255f);
+                finalAlpha[i] = a8 < 4 ? (byte)0 : (byte)Math.Clamp(a8, 0, 255);
+                isExterior[i] = finalAlpha[i] == 0;
+            }
+        }
+
+        // 3) Estimate actual exterior background color (black, white, magenta, navy, etc.) for universal decontamination
+        double bgSumR = 0, bgSumG = 0, bgSumB = 0;
+        int bgSamples = 0;
+        int bgStride = Math.Max(1, count / 16384);
+        for (int i = 0; i < count; i += bgStride)
+        {
+            if (isExterior[i] && alpha[i] < 0.05f && (!srcHasAlphaFmt || srcAlpha[i] > 200))
+            {
+                bgSumR += rArr[i];
+                bgSumG += gArr[i];
+                bgSumB += bArr[i];
+                bgSamples++;
+            }
+        }
+        bool hasBgEstimate = bgSamples >= 16;
+        float bgR = hasBgEstimate ? (float)(bgSumR / bgSamples) : 0f;
+        float bgG = hasBgEstimate ? (float)(bgSumG / bgSamples) : 0f;
+        float bgB = hasBgEstimate ? (float)(bgSumB / bgSamples) : 0f;
+
+        // 4) Foreground Color Estimation (multi-pass boundary color decontamination):
+        // Identify clean interior foreground donors (high matte alpha & eroded 3px from outer silhouette)
+        // and propagate true interior colors cleanly across EVERY opaque/semi-transparent rim pixel.
         bool[] cleanDonor = new bool[count];
         int donorCount = 0;
         for (int i = 0; i < count; i++)
         {
-            if (alpha[i] >= 0.96f && (!srcHasAlphaFmt || srcAlpha[i] >= 245))
+            if (finalAlpha[i] == 255 && alpha[i] >= 0.96f && (!srcHasAlphaFmt || srcAlpha[i] >= 245))
             {
                 cleanDonor[i] = true;
                 donorCount++;
             }
         }
 
-        // Erode cleanDonor by 2px so outermost halo-contaminated pixels are reconstructed from clean interior
-        if (donorCount > 64 && w >= 5 && h >= 5)
+        if (donorCount > 64 && w >= 7 && h >= 7)
         {
             bool[] eroded = new bool[count];
-            for (int pass = 0; pass < 2; pass++)
+            for (int pass = 0; pass < 3; pass++)
             {
                 Array.Clear(eroded, 0, count);
                 Parallel.For(1, h - 1, y =>
@@ -3070,7 +3399,7 @@ public static class ModelEngine
         float[] nextB = (float[])fgB.Clone();
         bool[] nextKnown = (bool[])known.Clone();
 
-        for (int pass = 0; pass < 14; pass++)
+        for (int pass = 0; pass < 18; pass++)
         {
             int changed = 0;
             Parallel.For(0, h, y =>
@@ -3080,7 +3409,7 @@ public static class ModelEngine
                 for (int x = 0; x < w; x++)
                 {
                     int idx = row + x;
-                    if (known[idx] || alpha[idx] < 0.01f) continue;
+                    if (known[idx] || finalAlpha[idx] == 0) continue;
 
                     float sr = 0f, sg = 0f, sb = 0f;
                     int n = 0;
@@ -3120,215 +3449,7 @@ public static class ModelEngine
             Array.Copy(nextKnown, known, count);
         }
 
-        // 3) Decide Smooth vs Cutout Binary Alpha output
-        bool useCutout = alphaCutoutMode == 2 || (alphaCutoutMode == 1 && !srcHasSemi);
-        byte[] finalAlpha = new byte[count];
-
-        if (useCutout)
-        {
-            // Morphological outside-in border BFS flood-fill ("en dıştan en içeri tarama + aralık genişliği sızma eşiği"):
-            // - bleedThresholdPercent (0..100%): controls how narrow an opening the exterior flood-fill can squeeze through.
-            //   * 100% -> sealRadius = 0 px (can pass through even a 1px open gap, but STILL NEVER enters a completely closed interior cavity).
-            //   * 0%   -> sealRadius = maxSealRadius (blocks narrow gaps/cracks up to 2*maxSealRadius px wide).
-            // - Everything not reached from the outer borders is automatically locked to solid alpha = 255.
-            int bleedPct = Math.Clamp(bleedThresholdPercent, 0, 100);
-            bool[] isBg = new bool[count];
-            for (int i = 0; i < count; i++)
-                isBg[i] = alpha[i] < 0.5f || (srcHasAlphaFmt && srcAlpha[i] == 0);
-
-            int minDim = Math.Min(w, h);
-            int maxSealRadius = Math.Clamp((int)MathF.Round(minDim * 0.025f), 8, 64);
-            int sealRadius = (int)MathF.Round((100 - bleedPct) / 100f * maxSealRadius);
-
-            bool[] isExterior = new bool[count];
-            int[] queue = new int[count];
-
-            if (sealRadius <= 0)
-            {
-                // 100% bleed: pure 4-connected outside-in flood-fill through any connected background gap.
-                // Completely closed interior pockets are never reached and stay solid 255.
-                int qHead = 0, qTail = 0;
-                void TrySeedDirect(int idx)
-                {
-                    if (!isExterior[idx] && isBg[idx])
-                    {
-                        isExterior[idx] = true;
-                        queue[qTail++] = idx;
-                    }
-                }
-
-                for (int x = 0; x < w; x++)
-                {
-                    TrySeedDirect(x);
-                    TrySeedDirect((h - 1) * w + x);
-                }
-                for (int y = 1; y < h - 1; y++)
-                {
-                    TrySeedDirect(y * w);
-                    TrySeedDirect(y * w + (w - 1));
-                }
-
-                while (qHead < qTail)
-                {
-                    int cur = queue[qHead++];
-                    int cx = cur % w;
-                    int cy = cur / w;
-                    if (cx > 0) TrySeedDirect(cur - 1);
-                    if (cx + 1 < w) TrySeedDirect(cur + 1);
-                    if (cy > 0) TrySeedDirect(cur - w);
-                    if (cy + 1 < h) TrySeedDirect(cur + w);
-                }
-            }
-            else
-            {
-                // Step A: Multi-source 4-connected BFS distance from foreground up to sealRadius.
-                // Any gap of width <= 2 * sealRadius has distToFg <= sealRadius everywhere and is sealed!
-                short[] distToFg = new short[count];
-                Array.Fill(distToFg, short.MaxValue);
-                int qHead = 0, qTail = 0;
-
-                for (int y = 0; y < h; y++)
-                {
-                    int row = y * w;
-                    for (int x = 0; x < w; x++)
-                    {
-                        int idx = row + x;
-                        if (isBg[idx]) continue;
-                        distToFg[idx] = 0;
-                        // Only enqueue foreground boundary pixels that touch background
-                        bool touchesBg = (x > 0 && isBg[idx - 1])
-                                      || (x + 1 < w && isBg[idx + 1])
-                                      || (y > 0 && isBg[idx - w])
-                                      || (y + 1 < h && isBg[idx + w]);
-                        if (touchesBg)
-                            queue[qTail++] = idx;
-                    }
-                }
-
-                while (qHead < qTail)
-                {
-                    int cur = queue[qHead++];
-                    short nextDist = (short)(distToFg[cur] + 1);
-                    if (nextDist > sealRadius) continue;
-
-                    int cx = cur % w;
-                    int cy = cur / w;
-                    if (cx > 0 && distToFg[cur - 1] > nextDist) { distToFg[cur - 1] = nextDist; queue[qTail++] = cur - 1; }
-                    if (cx + 1 < w && distToFg[cur + 1] > nextDist) { distToFg[cur + 1] = nextDist; queue[qTail++] = cur + 1; }
-                    if (cy > 0 && distToFg[cur - w] > nextDist) { distToFg[cur - w] = nextDist; queue[qTail++] = cur - w; }
-                    if (cy + 1 < h && distToFg[cur + w] > nextDist) { distToFg[cur + w] = nextDist; queue[qTail++] = cur + w; }
-                }
-
-                // Step B: Outside-in border BFS only through wide-enough background core (distToFg > sealRadius)
-                qHead = 0;
-                qTail = 0;
-                void TrySeedCore(int idx)
-                {
-                    if (!isExterior[idx] && isBg[idx] && distToFg[idx] > sealRadius)
-                    {
-                        isExterior[idx] = true;
-                        queue[qTail++] = idx;
-                    }
-                }
-
-                for (int x = 0; x < w; x++)
-                {
-                    TrySeedCore(x);
-                    TrySeedCore((h - 1) * w + x);
-                }
-                for (int y = 1; y < h - 1; y++)
-                {
-                    TrySeedCore(y * w);
-                    TrySeedCore(y * w + (w - 1));
-                }
-
-                while (qHead < qTail)
-                {
-                    int cur = queue[qHead++];
-                    int cx = cur % w;
-                    int cy = cur / w;
-                    if (cx > 0) TrySeedCore(cur - 1);
-                    if (cx + 1 < w) TrySeedCore(cur + 1);
-                    if (cy > 0) TrySeedCore(cur - w);
-                    if (cy + 1 < h) TrySeedCore(cur + w);
-                }
-
-                // Step C: Restore crisp outer silhouette by expanding flooded core back by sealRadius steps inside isBg
-                short[] expandDist = distToFg; // reuse buffer
-                Array.Fill(expandDist, short.MaxValue);
-                qHead = 0;
-                qTail = 0;
-
-                for (int y = 0; y < h; y++)
-                {
-                    int row = y * w;
-                    for (int x = 0; x < w; x++)
-                    {
-                        int idx = row + x;
-                        if (!isExterior[idx]) continue;
-                        expandDist[idx] = 0;
-                        bool touchesUnfloodedBg = (x > 0 && isBg[idx - 1] && !isExterior[idx - 1])
-                                               || (x + 1 < w && isBg[idx + 1] && !isExterior[idx + 1])
-                                               || (y > 0 && isBg[idx - w] && !isExterior[idx - w])
-                                               || (y + 1 < h && isBg[idx + w] && !isExterior[idx + w]);
-                        if (touchesUnfloodedBg)
-                            queue[qTail++] = idx;
-                    }
-                }
-
-                while (qHead < qTail)
-                {
-                    int cur = queue[qHead++];
-                    short nextStep = (short)(expandDist[cur] + 1);
-                    if (nextStep > sealRadius) continue;
-
-                    int cx = cur % w;
-                    int cy = cur / w;
-                    if (cx > 0 && isBg[cur - 1] && !isExterior[cur - 1]) { isExterior[cur - 1] = true; expandDist[cur - 1] = nextStep; queue[qTail++] = cur - 1; }
-                    if (cx + 1 < w && isBg[cur + 1] && !isExterior[cur + 1]) { isExterior[cur + 1] = true; expandDist[cur + 1] = nextStep; queue[qTail++] = cur + 1; }
-                    if (cy > 0 && isBg[cur - w] && !isExterior[cur - w]) { isExterior[cur - w] = true; expandDist[cur - w] = nextStep; queue[qTail++] = cur - w; }
-                    if (cy + 1 < h && isBg[cur + w] && !isExterior[cur + w]) { isExterior[cur + w] = true; expandDist[cur + w] = nextStep; queue[qTail++] = cur + w; }
-                }
-            }
-
-            // Exterior = 0, entire interior = solid 255
-            for (int i = 0; i < count; i++)
-                finalAlpha[i] = isExterior[i] ? (byte)0 : (byte)255;
-
-            // Remove only isolated 1px stray exterior specks (never punch interior holes)
-            if (w >= 3 && h >= 3)
-            {
-                byte[] snap = (byte[])finalAlpha.Clone();
-                Parallel.For(1, h - 1, y =>
-                {
-                    int row = y * w;
-                    int up = row - w;
-                    int dn = row + w;
-                    for (int x = 1; x < w - 1; x++)
-                    {
-                        int idx = row + x;
-                        if (snap[idx] == 0) continue;
-                        int n4 = (snap[up + x] != 0 ? 1 : 0) + (snap[dn + x] != 0 ? 1 : 0)
-                               + (snap[idx - 1] != 0 ? 1 : 0) + (snap[idx + 1] != 0 ? 1 : 0);
-                        int n8 = n4
-                               + (snap[up + x - 1] != 0 ? 1 : 0) + (snap[up + x + 1] != 0 ? 1 : 0)
-                               + (snap[dn + x - 1] != 0 ? 1 : 0) + (snap[dn + x + 1] != 0 ? 1 : 0);
-                        if (n4 == 0 || n8 <= 1)
-                            finalAlpha[idx] = 0;
-                    }
-                });
-            }
-        }
-        else
-        {
-            for (int i = 0; i < count; i++)
-            {
-                int a8 = (int)MathF.Round(alpha[i] * 255f);
-                finalAlpha[i] = a8 < 4 ? (byte)0 : (byte)Math.Clamp(a8, 0, 255);
-            }
-        }
-
-        // 4) Write clean 32-bit ARGB result (blending reconstructed FG color onto non-donor rim pixels)
+        // 5) Write clean 32-bit ARGB result (universal background decontamination on all non-donor rim pixels)
         var result = new Bitmap(w, h, PixelFormat.Format32bppArgb);
         BitmapData outData = result.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
         try
@@ -3362,18 +3483,46 @@ public static class ModelEngine
                         }
                         else
                         {
-                            // Boundary/fringe pixel: blend reconstructed interior FG color strongly where
-                            // alpha is lower or magenta/navy chroma excess is detected.
                             float pr = rArr[idx], pg = gArr[idx], pb = bArr[idx];
                             float nr = fgR[idx], ng = fgG[idx], nb = fgB[idx];
+
+                            // In cutout mode, any pixel with alpha < 0.96 had background blended into it;
+                            // strongly replace with reconstructed interior FG color to eliminate dark/black/colored halos.
+                            float wAlpha = useCutout
+                                ? Math.Clamp((0.97f - alpha[idx]) / 0.25f, 0f, 1f)
+                                : Math.Clamp((0.96f - alpha[idx]) / 0.45f, 0f, 1f);
+
                             float magExcess = (MathF.Min(pr, pb) - pg) - (MathF.Min(nr, nb) - ng);
                             float blueExcess = (pb - pg) - (nb - ng);
-                            float wAlpha = Math.Clamp(1f - alpha[idx], 0f, 1f);
                             float wChroma = Math.Clamp((magExcess - 6f) / 28f, 0f, 1f);
                             float wBlue = Math.Clamp((blueExcess - 14f) / 36f, 0f, 1f);
-                            float blend = MathF.Max(wAlpha, MathF.Max(wChroma, wBlue));
+
+                            // Universal estimated-background pull detector (handles black, dark gray, white, green, etc.)
+                            float wBgPull = 0f;
+                            if (hasBgEstimate)
+                            {
+                                float fgBgDist = MathF.Sqrt((nr - bgR) * (nr - bgR) + (ng - bgG) * (ng - bgG) + (nb - bgB) * (nb - bgB));
+                                if (fgBgDist > 28f)
+                                {
+                                    float pBgDist = MathF.Sqrt((pr - bgR) * (pr - bgR) + (pg - bgG) * (pg - bgG) + (pb - bgB) * (pb - bgB));
+                                    float pFgDist = MathF.Sqrt((pr - nr) * (pr - nr) + (pg - ng) * (pg - ng) + (pb - nb) * (pb - nb));
+                                    // If rim pixel is pulled toward background color, replace it cleanly with reconstructed FG
+                                    float pullRatio = pFgDist / MathF.Max(1f, pFgDist + pBgDist);
+                                    if (pullRatio > 0.35f)
+                                        wBgPull = Math.Clamp((pullRatio - 0.35f) / 0.30f, 0f, 1f);
+                                }
+                            }
+
+                            // Also catch dark/black halo darkening even when source had pre-existing transparent background
+                            float pLuma = 0.299f * pr + 0.587f * pg + 0.114f * pb;
+                            float nLuma = 0.299f * nr + 0.587f * ng + 0.114f * nb;
+                            float wDarkFringe = (nLuma > 45f && pLuma < nLuma * 0.62f)
+                                ? Math.Clamp((nLuma * 0.62f - pLuma) / MathF.Max(20f, nLuma * 0.40f), 0f, 1f)
+                                : 0f;
+
+                            float blend = MathF.Max(MathF.Max(wAlpha, wBgPull), MathF.Max(wDarkFringe, MathF.Max(wChroma, wBlue)));
                             if (srcHasAlphaFmt && srcAlpha[idx] < 245)
-                                blend = MathF.Max(blend, 0.85f);
+                                blend = MathF.Max(blend, 0.90f);
 
                             rVal = pr * (1f - blend) + nr * blend;
                             gVal = pg * (1f - blend) + ng * blend;

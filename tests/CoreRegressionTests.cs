@@ -1275,4 +1275,66 @@ public class CoreRegressionTests
             try { Directory.Delete(root, true); } catch { }
         }
     }
+
+    [Fact]
+    public void Matting_DecontaminatesBlackBackground_PeelsVNotch_And_RemovesSpecks()
+    {
+        const int w = 128, h = 128;
+        using var src = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        float[] matte = new float[w * h];
+
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                // Pure black background
+                src.SetPixel(x, y, Color.FromArgb(255, 0, 0, 0));
+                matte[y * w + x] = 0f;
+            }
+        }
+
+        // Bright red body [30..98, 40..108] + stem [62..66, 16..40] creating sharp V-notches at (59,38) & (69,38)
+        for (int y = 40; y <= 108; y++)
+        {
+            for (int x = 30; x <= 98; x++)
+            {
+                bool isRim = x <= 31 || x >= 97 || y <= 41 || y >= 107;
+                // Simulate dark/black-contaminated rim pixels
+                src.SetPixel(x, y, isRim ? Color.FromArgb(255, 80, 10, 10) : Color.FromArgb(255, 220, 30, 30));
+                matte[y * w + x] = isRim ? 0.72f : 1.0f;
+            }
+        }
+        for (int y = 16; y < 40; y++)
+        {
+            for (int x = 62; x <= 66; x++)
+            {
+                src.SetPixel(x, y, Color.FromArgb(255, 140, 90, 40));
+                matte[y * w + x] = 1.0f;
+            }
+        }
+
+        // Disconnected 2x2 stray noise speck outside silhouette
+        for (int y = 10; y <= 11; y++)
+        {
+            for (int x = 10; x <= 11; x++)
+            {
+                src.SetPixel(x, y, Color.FromArgb(255, 20, 20, 20));
+                matte[y * w + x] = 0.8f;
+            }
+        }
+
+        using var outBmp = ModelEngine.ApplyMattingWithForegroundEstimation(src, matte, w, h, alphaCutoutMode: 2, bleedThresholdPercent: 30);
+
+        // 1) Concave V-notch right next to stem must remain transparent (no black triangle!)
+        Assert.Equal(0, outBmp.GetPixel(60, 38).A);
+        Assert.Equal(0, outBmp.GetPixel(68, 38).A);
+
+        // 2) Floating 2x2 exterior noise speck must be removed
+        Assert.Equal(0, outBmp.GetPixel(10, 10).A);
+
+        // 3) Dark-fringed rim pixel must be decontaminated back toward bright interior red
+        var rimPx = outBmp.GetPixel(31, 70);
+        Assert.Equal(255, rimPx.A);
+        Assert.True(rimPx.R >= 180, $"Black-fringe rim pixel was not decontaminated (R={rimPx.R})");
+    }
 }
