@@ -129,7 +129,8 @@ Modern hybrid CPUs (e.g., Intel Core Ultra P-Core + E-Core architectures) suffer
 ## Adaptive DXGI VRAM Control & Zero-Bitmap 10-Bit Pipeline
 
 - **Zero-Bitmap Raw Memory Pipeline:** During tiled image and video upscaling, models read from pooled `RGBA32` byte arrays and write directly into pooled `ushort[] RGBA64LE` frames ([`ModelEngine.cs`](src/main/cs/ModelEngine.cs)), preserving true 10-bit/HDR precision without GDI+ `Bitmap` / `LockBits` allocations per tile or per frame.
-- **Live DXGI Telemetry (`Vortice.DXGI`):** `DeviceEnumerator.DxgiVramSampler` monitors dedicated local VRAM budget vs consumption and non-local shared RAM spillover, enforcing a `256 MB` driver headroom margin while locking tile sizes per session to prevent DirectML `0xC0000005` memory instability.
+- **Live DXGI Telemetry (`Vortice.DXGI`):** `DeviceEnumerator.DxgiVramSampler` monitors dedicated local VRAM budget vs consumption and non-local shared RAM spillover, enforcing a `256 MB` driver headroom margin while locking tile sizes per session to prevent GPU memory fragmentation and shared-RAM paging.
+- **GPU Saturation & PNG Compression Tuning (`--png-mode`):** For flat, uninterrupted GPU 3D utilization (no sawtooth drops in Task Manager during batch/image upscaling), use **Full Parallel Balanced** (`Balanced` / `--png-mode balanced`, default). **Full Parallel Maximum** (`Maximum`) or **Single-Core** encoding can become CPU-bound on fast GPUs, causing the GPU to wait idle while high-ratio Deflate compression finishes—producing a visible sawtooth utilization pattern in exchange for slightly smaller PNG files.
 - **Video Checkpoints:** Long video renders checkpoint completed segments so interrupted jobs can resume seamlessly instead of restarting from frame `0`.
 
 ---
@@ -139,7 +140,7 @@ Modern hybrid CPUs (e.g., Intel Core Ultra P-Core + E-Core architectures) suffer
 The audio engine reconstructs missing high-frequency harmonics (`> 12–16 kHz`) lost during MP3/OGG/AAC perceptual encoding:
 
 1. **Decode:** Extracts audio streams from audio files or video containers via FFmpeg (`FFmpeg.AutoGen`).
-2. **AI Bandwidth Extension (`48 kHz`):** Runs specialized ONNX audio super-resolution graphs (supporting paired generator/vocoder architectures while hiding companion helper graphs in the model catalog). If DirectML rejects an operator (e.g., certain `ConvTranspose` nodes), [`AudioProcessor`](src/main/cs/AudioProcessor.cs) catches the runtime exception and seamlessly retries on CPU.
+2. **AI Bandwidth Extension (`48 kHz`) & Zero-Phase Spectral Patching:** Runs specialized ONNX audio super-resolution graphs (supporting paired analyzer/vocoder pipelines while hiding companion helper graphs in the model catalog) and preserves 100% of the untouched original baseband below the detected cutoff frequency via [`AudioDsp.PatchHighFrequenciesSpectral`](src/main/cs/AudioDsp.cs) with an anti-screech physical ceiling. If a hardware provider rejects an operator (e.g., certain `ConvTranspose` nodes), [`AudioProcessor`](src/main/cs/AudioProcessor.cs) catches the runtime exception and seamlessly retries on CPU.
 3. **Resampling & Mastering:** Upsamples `48 kHz → 96 kHz / 192 kHz` using FFmpeg's **`libsoxr` (`precision=28.0`)**, normalizes peaks via [`SimdMatrix.ScaleAndClamp`](src/main/cs/SimdMatrix.cs) (`-1 dBTP`), preserves source metadata tags, and renders interactive before/after FFT spectrum comparisons ([`AudioDsp.cs`](src/main/cs/AudioDsp.cs)).
 
 ---
