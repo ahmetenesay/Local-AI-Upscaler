@@ -11,8 +11,7 @@
     <PlatformTarget Condition="'$(RuntimeIdentifier)' != 'win-arm64'">x64</PlatformTarget>
     <PlatformTarget Condition="'$(RuntimeIdentifier)' == 'win-arm64'">ARM64</PlatformTarget>
     <DefineConstants Condition="'$(RuntimeIdentifier)' == 'win-arm64'">$(DefineConstants);WIN_ARM64</DefineConstants>
-    <PublishSingleFile>true</PublishSingleFile>
-    <IncludeNativeLibrariesForSelfExtract>false</IncludeNativeLibrariesForSelfExtract>
+    <PublishSingleFile>false</PublishSingleFile>
     <NoWarn>$(NoWarn);WFO1000</NoWarn>
     <DefaultItemExcludes>$(DefaultItemExcludes);tests\**</DefaultItemExcludes>
     <!-- GC Configuration: Server GC for high-throughput image/tensor processing -->
@@ -47,7 +46,7 @@
     <EmbeddedResource Include="localaiupscaler.ico">
       <LogicalName>LocalAIUpscaler.localaiupscaler.ico</LogicalName>
     </EmbeddedResource>
-    <Content Include="src\main\models-onnx\*.onnx">
+    <Content Include="src\main\models-onnx\*.onnx" Condition="'$(LiteBuild)' != 'true'">
       <CopyToOutputDirectory>Never</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
       <Link>models-onnx\%(Filename)%(Extension)</Link>
@@ -83,7 +82,7 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>languages\%(Filename)%(Extension)</Link>
     </Content>
-    <Content Include="src\main\binaries\*.dll" Condition="Exists('src\main\binaries')">
+    <Content Include="src\main\binaries\*.dll" Condition="'$(LiteBuild)' != 'true' And Exists('src\main\binaries')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Link>binaries\%(Filename)%(Extension)</Link>
     </Content>

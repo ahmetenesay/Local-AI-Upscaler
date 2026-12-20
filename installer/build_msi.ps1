@@ -18,7 +18,7 @@ $liteStage = Join-Path $outDir "_lite_stage_$Arch"
 if ($Lite) {
     if (Test-Path $liteStage) { Remove-Item -Recurse -Force $liteStage }
     New-Item -ItemType Directory -Force -Path $liteStage | Out-Null
-    Get-ChildItem $pubDir | Where-Object { $_.Name -ne "models-onnx" } | ForEach-Object {
+    Get-ChildItem $pubDir | Where-Object { $_.Name -ne "models-onnx" -and $_.Name -ne "binaries" } | ForEach-Object {
         Copy-Item $_.FullName -Destination $liteStage -Recurse -Force
     }
     $sourceDir = $liteStage
