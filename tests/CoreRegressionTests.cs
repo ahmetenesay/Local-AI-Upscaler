@@ -1337,4 +1337,37 @@ public class CoreRegressionTests
         Assert.Equal(255, rimPx.A);
         Assert.True(rimPx.R >= 180, $"Black-fringe rim pixel was not decontaminated (R={rimPx.R})");
     }
+
+    [Fact]
+    public void Matting_CutsOutBackgroundColoredChainWindow()
+    {
+        const int size = 64;
+        using var src = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        float[] matte = new float[size * size];
+
+        // Black exterior (0,0,0), bright teal sign+chain ring [12..52], enclosed black chain window [24..40]
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                bool inRing = x >= 12 && x <= 52 && y >= 12 && y <= 52;
+                bool inWindow = x >= 24 && x <= 40 && y >= 24 && y <= 40;
+                if (inRing && !inWindow)
+                {
+                    src.SetPixel(x, y, Color.FromArgb(255, 80, 190, 175));
+                    matte[y * size + x] = 1.0f;
+                }
+                else
+                {
+                    src.SetPixel(x, y, Color.FromArgb(255, 0, 0, 0));
+                    matte[y * size + x] = 0.0f;
+                }
+            }
+        }
+
+        using var outBmp = ModelEngine.ApplyMattingWithForegroundEstimation(src, matte, size, size, alphaCutoutMode: 2, bleedThresholdPercent: 30);
+        Assert.Equal(0, outBmp.GetPixel(0, 0).A);     // Exterior transparent
+        Assert.Equal(255, outBmp.GetPixel(16, 16).A); // Teal frame opaque
+        Assert.Equal(0, outBmp.GetPixel(32, 32).A);   // Enclosed black chain window cleanly cut out
+    }
 }

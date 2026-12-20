@@ -3330,9 +3330,10 @@ public static class ModelEngine
             }
         }
 
-        // 3) Estimate actual exterior background color (black, white, magenta, navy, etc.) for universal decontamination
+        // 3) Estimate actual exterior background color & foreground color for universal decontamination + hole/notch cleanup
         double bgSumR = 0, bgSumG = 0, bgSumB = 0;
-        int bgSamples = 0;
+        double fgSumR = 0, fgSumG = 0, fgSumB = 0;
+        int bgSamples = 0, fgSamples = 0;
         int bgStride = Math.Max(1, count / 16384);
         for (int i = 0; i < count; i += bgStride)
         {
@@ -3343,11 +3344,85 @@ public static class ModelEngine
                 bgSumB += bArr[i];
                 bgSamples++;
             }
+            else if (finalAlpha[i] == 255 && alpha[i] >= 0.90f)
+            {
+                fgSumR += rArr[i];
+                fgSumG += gArr[i];
+                fgSumB += bArr[i];
+                fgSamples++;
+            }
         }
         bool hasBgEstimate = bgSamples >= 16;
         float bgR = hasBgEstimate ? (float)(bgSumR / bgSamples) : 0f;
         float bgG = hasBgEstimate ? (float)(bgSumG / bgSamples) : 0f;
         float bgB = hasBgEstimate ? (float)(bgSumB / bgSamples) : 0f;
+        float fgMeanR = fgSamples > 0 ? (float)(fgSumR / fgSamples) : 0f;
+        float fgMeanG = fgSamples > 0 ? (float)(fgSumG / fgSamples) : 0f;
+        float fgMeanB = fgSamples > 0 ? (float)(fgSumB / fgSamples) : 0f;
+        float globalFgBgContrast = hasBgEstimate && fgSamples > 0
+            ? MathF.Sqrt((fgMeanR - bgR) * (fgMeanR - bgR) + (fgMeanG - bgG) * (fgMeanG - bgG) + (fgMeanB - bgB) * (fgMeanB - bgB))
+            : 0f;
+
+        if (useCutout && hasBgEstimate && globalFgBgContrast > 40f)
+        {
+            // Cut out enclosed windows/pockets that are BOTH confident background (alpha < 0.12) AND match
+            // the exterior backdrop color (e.g., black window between hanging_sign chains), while still
+            // protecting same-color interior details.
+            for (int i = 0; i < count; i++)
+            {
+                if (finalAlpha[i] == 0 || alpha[i] >= 0.12f) continue;
+                float dr = rArr[i] - bgR, dg = gArr[i] - bgG, db = bArr[i] - bgB;
+                if (dr * dr + dg * dg + db * db <= 35f * 35f)
+                {
+                    finalAlpha[i] = 0;
+                    isExterior[i] = true;
+                }
+            }
+
+            // Peel exterior-connected concave pockets (e.g., breeze_rod swirl crevices) where alpha < 0.40
+            // and pixel color matches the exterior backdrop.
+            int[] peelQ = new int[count];
+            int pqh = 0, pqt = 0;
+            for (int y = 0; y < h; y++)
+            {
+                int row = y * w;
+                for (int x = 0; x < w; x++)
+                {
+                    int idx = row + x;
+                    if (finalAlpha[idx] == 0 || alpha[idx] >= 0.40f) continue;
+                    float dr = rArr[idx] - bgR, dg = gArr[idx] - bgG, db = bArr[idx] - bgB;
+                    if (dr * dr + dg * dg + db * db > 35f * 35f) continue;
+                    bool adjExt = (x > 0 && finalAlpha[idx - 1] == 0)
+                               || (x + 1 < w && finalAlpha[idx + 1] == 0)
+                               || (y > 0 && finalAlpha[idx - w] == 0)
+                               || (y + 1 < h && finalAlpha[idx + w] == 0);
+                    if (adjExt)
+                    {
+                        finalAlpha[idx] = 0;
+                        isExterior[idx] = true;
+                        peelQ[pqt++] = idx;
+                    }
+                }
+            }
+            while (pqh < pqt)
+            {
+                int cur = peelQ[pqh++];
+                int cx = cur % w, cy = cur / w;
+                void TryPeel(int nIdx)
+                {
+                    if (finalAlpha[nIdx] == 0 || alpha[nIdx] >= 0.40f) return;
+                    float dr = rArr[nIdx] - bgR, dg = gArr[nIdx] - bgG, db = bArr[nIdx] - bgB;
+                    if (dr * dr + dg * dg + db * db > 35f * 35f) return;
+                    finalAlpha[nIdx] = 0;
+                    isExterior[nIdx] = true;
+                    peelQ[pqt++] = nIdx;
+                }
+                if (cx > 0) TryPeel(cur - 1);
+                if (cx + 1 < w) TryPeel(cur + 1);
+                if (cy > 0) TryPeel(cur - w);
+                if (cy + 1 < h) TryPeel(cur + w);
+            }
+        }
 
         // 4) Foreground Color Estimation (multi-pass boundary color decontamination):
         // Identify clean interior foreground donors (high matte alpha & eroded 3px from outer silhouette)
