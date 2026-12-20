@@ -33,7 +33,7 @@ public static class CliRunner
         "--version", "-v", "version",
         "devices", "models", "info",
         "image", "video", "audio", "batch",
-        "telemetry", "monitor", "logs", "env", "install-path", "download-models", "update"
+        "telemetry", "monitor", "logs", "env", "install-path", "download-models", "download-binaries", "update"
     };
 
     public static bool ShouldRunCli(string[] args)
@@ -119,6 +119,7 @@ public static class CliRunner
                 "monitor" => await CliUi.RunMonitorAsync(ResolveIntOption(args, "--interval", "-n", null, 500, 200, 5000), cts.Token),
                 "install-path" => RunInstallPath(),
                 "download-models" => await RunDownloadModelsAsync(args, quiet, cts.Token),
+                "download-binaries" => await RunDownloadBinariesAsync(args, quiet, cts.Token),
                 "update" => await RunUpdateAsync(args, quiet, cts.Token),
                 "image" => await RunImageAsync(args, quiet, cts.Token),
                 "video" => await RunVideoAsync(args, quiet, cts.Token),
@@ -238,8 +239,9 @@ public static class CliRunner
         filtered = typeFilter switch
         {
             "audio" or "ses" => filtered.Where(m => ModelCatalog.IsAudioModel(m.Entry)),
-            "interp" or "fps" => filtered.Where(m => m.Entry.ModelType == "Frame Interpolate"),
-            "image" or "video" or "upscale" => filtered.Where(m => !ModelCatalog.IsAudioModel(m.Entry) && m.Entry.ModelType != "Frame Interpolate"),
+            "interp" or "fps" => filtered.Where(m => ModelCatalog.IsFrameInterpolationModel(m.Entry)),
+            "matting" or "bg" or "cutout" => filtered.Where(m => string.Equals(m.Entry.ModelType, "Matting", StringComparison.OrdinalIgnoreCase)),
+            "image" or "video" or "upscale" => filtered.Where(m => !ModelCatalog.IsAudioModel(m.Entry) && !ModelCatalog.IsFrameInterpolationModel(m.Entry)),
             _ => filtered
         };
 
@@ -247,7 +249,10 @@ public static class CliRunner
         Console.WriteLine(Loc.F("cli.models.header", list.Count, typeFilter));
         foreach (var m in list)
         {
-            string kind = ModelCatalog.IsAudioModel(m.Entry) ? "Ses" : (m.Entry.ModelType == "Frame Interpolate" ? "FPS" : "Görsel/Video");
+            string kind = ModelCatalog.IsAudioModel(m.Entry) ? "Ses"
+                        : ModelCatalog.IsFrameInterpolationModel(m.Entry) ? "FPS"
+                        : string.Equals(m.Entry.ModelType, "Matting", StringComparison.OrdinalIgnoreCase) ? "Matting"
+                        : "Görsel/Video";
             Console.WriteLine($"  [{kind,-12}] {m.Entry.DisplayName,-36} ({m.File})");
         }
         return 0;
@@ -379,32 +384,202 @@ public static class CliRunner
     }
 
     private const string HfModelsRepo = "chiretallyn/Local-AI-Upscaler-Models";
+    private const string HfBinariesArchiveName = "laiu_binaries.tar.zst";
+    private const long MaxBinariesArchiveExpandedBytes = 2L * 1024 * 1024 * 1024; // 2 GB decompression bomb ceiling
+    private const long MaxSingleDllBytes = 512L * 1024 * 1024;
+
+    private static string ResolveWritableStorageDir(string preferredDir, string localAppDataSubdir, bool quiet)
+    {
+        try
+        {
+            Directory.CreateDirectory(preferredDir);
+            string probe = Path.Combine(preferredDir, $".laiu_write_probe_{Environment.ProcessId}.tmp");
+            File.WriteAllText(probe, "ok");
+            File.Delete(probe);
+            return preferredDir;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            string fallback = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "LocalAIUpscaler",
+                localAppDataSubdir);
+            Directory.CreateDirectory(fallback);
+            if (!quiet)
+                Console.WriteLine($"[UAC] '{preferredDir}' yazma korumalı; kullanıcı dizini kullanılıyor: {fallback}");
+            return fallback;
+        }
+    }
+
+    private static string? TryExtractHfSha256(System.Text.Json.JsonElement item)
+    {
+        if (item.TryGetProperty("lfs", out var lfs) && lfs.ValueKind == System.Text.Json.JsonValueKind.Object
+            && lfs.TryGetProperty("oid", out var oidEl) && oidEl.ValueKind == System.Text.Json.JsonValueKind.String)
+        {
+            string? oid = oidEl.GetString();
+            if (!string.IsNullOrWhiteSpace(oid) && oid.Length == 64)
+                return oid.Trim();
+        }
+        return null;
+    }
+
+    private static async Task DownloadFileVerifiedAsync(
+        System.Net.Http.HttpClient http,
+        string url,
+        string tmpPath,
+        string? expectedSha256,
+        int bufferSize,
+        CancellationToken ct)
+    {
+        using var sha256 = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        using var resp = await http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, ct);
+        resp.EnsureSuccessStatusCode();
+        await using var src = await resp.Content.ReadAsStreamAsync(ct);
+        await using var dst = File.Create(tmpPath);
+        byte[] buf = new byte[bufferSize];
+        int read;
+        while ((read = await src.ReadAsync(buf, ct)) > 0)
+        {
+            sha256.AppendData(buf, 0, read);
+            await dst.WriteAsync(buf.AsMemory(0, read), ct);
+        }
+
+        if (!string.IsNullOrWhiteSpace(expectedSha256))
+        {
+            string actual = Convert.ToHexString(sha256.GetHashAndReset()).ToLowerInvariant();
+            if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                dst.Close();
+                try { File.Delete(tmpPath); } catch { }
+                throw new InvalidOperationException($"SHA-256 bütünlük doğrulaması başarısız! Beklenen={expectedSha256}, Alınan={actual}");
+            }
+        }
+    }
+
+    private static async Task<int> DownloadAndExtractBinariesArchiveAsync(
+        System.Net.Http.HttpClient http,
+        string repo,
+        string archiveRelPath,
+        long archiveSize,
+        string? archiveSha256,
+        string targetBinDir,
+        string? filter,
+        bool quiet,
+        CancellationToken ct)
+    {
+        Directory.CreateDirectory(targetBinDir);
+        string url = $"https://huggingface.co/{repo}/resolve/main/{Uri.EscapeDataString(archiveRelPath).Replace("%2F", "/")}";
+        string tmpArchive = Path.Combine(targetBinDir, $"{HfBinariesArchiveName}.downloading");
+
+        if (!quiet)
+        {
+            string sizeText = archiveSize > 0 ? $" ({archiveSize / 1024.0 / 1024.0:F1} MB)" : "";
+            Console.WriteLine($"[Binaries] İndiriliyor: {archiveRelPath}{sizeText}...");
+        }
+
+        try
+        {
+            await DownloadFileVerifiedAsync(http, url, tmpArchive, archiveSha256, 131072, ct);
+
+            if (!quiet) Console.WriteLine($"[Binaries] Zstandard (.tar.zst) arşivi ayıklanıyor -> {targetBinDir}");
+
+            int extracted = 0;
+            long totalExtractedBytes = 0;
+            byte[] copyBuf = new byte[131072];
+            await using (var archiveFs = File.OpenRead(tmpArchive))
+            await using (var zstdStream = new System.IO.Compression.ZstandardStream(archiveFs, System.IO.Compression.CompressionMode.Decompress))
+            await using (var tarReader = new System.Formats.Tar.TarReader(zstdStream))
+            {
+                while (await tarReader.GetNextEntryAsync(copyData: false, ct) is { } entry)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (entry.EntryType is not (System.Formats.Tar.TarEntryType.RegularFile or System.Formats.Tar.TarEntryType.V7RegularFile))
+                        continue;
+
+                    string fileName = Path.GetFileName(entry.Name.Replace('\\', '/'));
+                    if (string.IsNullOrWhiteSpace(fileName) || !fileName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (!string.IsNullOrWhiteSpace(filter) && !fileName.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string destPath = Path.Combine(targetBinDir, fileName);
+                    string tmpDll = destPath + ".extracting";
+                    if (entry.DataStream != null)
+                    {
+                        long entryBytes = 0;
+                        await using (var outFs = File.Create(tmpDll))
+                        {
+                            int r;
+                            while ((r = await entry.DataStream.ReadAsync(copyBuf, ct)) > 0)
+                            {
+                                entryBytes += r;
+                                totalExtractedBytes += r;
+                                if (entryBytes > MaxSingleDllBytes || totalExtractedBytes > MaxBinariesArchiveExpandedBytes)
+                                    throw new InvalidOperationException("Arşiv güvenlik sınırı aşıldı (decompression bomb koruması).");
+                                await outFs.WriteAsync(copyBuf.AsMemory(0, r), ct);
+                            }
+                        }
+                        File.Move(tmpDll, destPath, overwrite: true);
+                        extracted++;
+                        if (!quiet) Console.WriteLine($"  ✓ {fileName}");
+                    }
+                }
+            }
+
+            if (!quiet) Console.WriteLine($"✓ Binaries tamamlandı: {extracted} DLL ayıklandı ({targetBinDir}).");
+            return extracted;
+        }
+        finally
+        {
+            try { if (File.Exists(tmpArchive)) File.Delete(tmpArchive); } catch { }
+        }
+    }
 
     private static async Task<int> RunDownloadModelsAsync(string[] args, bool quiet, CancellationToken ct)
     {
-        string targetDir = Path.Combine(AppContext.BaseDirectory, "models-onnx");
-        Directory.CreateDirectory(targetDir);
+        string targetDir = ResolveWritableStorageDir(Path.Combine(AppContext.BaseDirectory, "models-onnx"), "models-onnx", quiet);
+        string binDir = ResolveWritableStorageDir(Path.Combine(AppContext.BaseDirectory, "binaries"), "binaries", quiet);
+        string repo = GetOption(args, "--repo") ?? HfModelsRepo;
+        if (!string.Equals(repo, HfModelsRepo, StringComparison.OrdinalIgnoreCase) && !HasFlag(args, "--allow-untrusted-repo"))
+        {
+            Console.Error.WriteLine($"Güvenlik: Özel repo ('{repo}') için '--allow-untrusted-repo' bayrağı gereklidir.");
+            return 2;
+        }
         string? filter = GetOption(args, "--filter", "-f");
+        bool skipBinaries = HasFlag(args, "--no-binaries");
 
         using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromMinutes(30) };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("LocalAIUpscaler/1.2.0");
 
-        if (!quiet) Console.WriteLine($"[HuggingFace] {HfModelsRepo} listesi alınıyor...");
-        string apiUrl = $"https://huggingface.co/api/models/{HfModelsRepo}/tree/main";
+        if (!quiet) Console.WriteLine($"[HuggingFace] {repo} listesi alınıyor...");
+        string apiUrl = $"https://huggingface.co/api/models/{repo}/tree/main";
         string json = await http.GetStringAsync(apiUrl, ct);
         using var doc = System.Text.Json.JsonDocument.Parse(json);
 
-        var onnxFiles = new List<(string Path, long Size)>();
+        var onnxFiles = new List<(string Path, long Size, string? Sha256)>();
+        (string Path, long Size, string? Sha256)? binariesArchive = null;
         foreach (var item in doc.RootElement.EnumerateArray())
         {
             if (item.TryGetProperty("path", out var pEl))
             {
                 string p = pEl.GetString() ?? "";
+                long sz = item.TryGetProperty("size", out var sEl) ? sEl.GetInt64() : 0;
+                string? sha = TryExtractHfSha256(item);
+                if (string.Equals(Path.GetFileName(p), HfBinariesArchiveName, StringComparison.OrdinalIgnoreCase))
+                {
+                    binariesArchive = (p, sz, sha);
+                    continue;
+                }
                 if (!p.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase)) continue;
                 if (!string.IsNullOrWhiteSpace(filter) && !p.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
-                long sz = item.TryGetProperty("size", out var sEl) ? sEl.GetInt64() : 0;
-                onnxFiles.Add((p, sz));
+                onnxFiles.Add((p, sz, sha));
             }
+        }
+
+        if (!skipBinaries && binariesArchive.HasValue && string.IsNullOrWhiteSpace(filter))
+        {
+            await DownloadAndExtractBinariesArchiveAsync(
+                http, repo, binariesArchive.Value.Path, binariesArchive.Value.Size, binariesArchive.Value.Sha256, binDir, filter: null, quiet, ct);
         }
 
         if (onnxFiles.Count == 0)
@@ -417,7 +592,7 @@ public static class CliRunner
         for (int i = 0; i < onnxFiles.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
-            var (relPath, size) = onnxFiles[i];
+            var (relPath, size, sha256) = onnxFiles[i];
             string fileName = Path.GetFileName(relPath);
             string destPath = Path.Combine(targetDir, fileName);
 
@@ -427,8 +602,105 @@ public static class CliRunner
                 continue;
             }
 
-            string url = $"https://huggingface.co/{HfModelsRepo}/resolve/main/{Uri.EscapeDataString(relPath).Replace("%2F", "/")}";
+            string url = $"https://huggingface.co/{repo}/resolve/main/{Uri.EscapeDataString(relPath).Replace("%2F", "/")}";
             if (!quiet) Console.WriteLine($"[{i + 1}/{onnxFiles.Count}] İndiriliyor: {fileName} ({size / 1024.0 / 1024.0:F1} MB)...");
+
+            string tmpPath = destPath + ".downloading";
+            await DownloadFileVerifiedAsync(http, url, tmpPath, sha256, 81920, ct);
+            if (File.Exists(destPath)) File.Delete(destPath);
+            File.Move(tmpPath, destPath);
+            downloaded++;
+        }
+
+        if (!quiet) Console.WriteLine($"✓ Tamamlandı: {downloaded} indirildi, {skipped} zaten mevcut ({targetDir}).");
+        return 0;
+    }
+
+    private static async Task<int> RunDownloadBinariesAsync(string[] args, bool quiet, CancellationToken ct)
+    {
+        string targetDir = ResolveWritableStorageDir(Path.Combine(AppContext.BaseDirectory, "binaries"), "binaries", quiet);
+        string repo = GetOption(args, "--repo") ?? HfModelsRepo;
+        if (!string.Equals(repo, HfModelsRepo, StringComparison.OrdinalIgnoreCase) && !HasFlag(args, "--allow-untrusted-repo"))
+        {
+            Console.Error.WriteLine($"Güvenlik: Özel repo ('{repo}') için '--allow-untrusted-repo' bayrağı gereklidir.");
+            return 2;
+        }
+        string? filter = GetOption(args, "--filter", "-f");
+
+        using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromMinutes(30) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("LocalAIUpscaler/1.2.0");
+
+        if (!quiet) Console.WriteLine($"[HuggingFace] {repo} içinde {HfBinariesArchiveName} aranıyor...");
+        try
+        {
+            string rootJson = await http.GetStringAsync($"https://huggingface.co/api/models/{repo}/tree/main", ct);
+            using var rootDoc = System.Text.Json.JsonDocument.Parse(rootJson);
+            foreach (var item in rootDoc.RootElement.EnumerateArray())
+            {
+                if (item.TryGetProperty("path", out var pEl))
+                {
+                    string p = pEl.GetString() ?? "";
+                    if (string.Equals(Path.GetFileName(p), HfBinariesArchiveName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        long sz = item.TryGetProperty("size", out var sEl) ? sEl.GetInt64() : 0;
+                        string? sha = TryExtractHfSha256(item);
+                        await DownloadAndExtractBinariesArchiveAsync(http, repo, p, sz, sha, targetDir, filter, quiet, ct);
+                        return 0;
+                    }
+                }
+            }
+        }
+        catch (System.Net.Http.HttpRequestException) { }
+
+        if (!quiet) Console.WriteLine($"[HuggingFace] {repo}/binaries listesi alınıyor...");
+        string apiUrl = $"https://huggingface.co/api/models/{repo}/tree/main/binaries";
+        string json;
+        try
+        {
+            json = await http.GetStringAsync(apiUrl, ct);
+        }
+        catch (System.Net.Http.HttpRequestException ex)
+        {
+            Console.Error.WriteLine($"{HfBinariesArchiveName} veya binaries/ klasörü '{repo}' reposunda bulunamadı: {ex.Message}");
+            return 1;
+        }
+
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        var dllFiles = new List<(string Path, long Size)>();
+        foreach (var item in doc.RootElement.EnumerateArray())
+        {
+            if (item.TryGetProperty("path", out var pEl))
+            {
+                string p = pEl.GetString() ?? "";
+                if (!p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.IsNullOrWhiteSpace(filter) && !p.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
+                long sz = item.TryGetProperty("size", out var sEl) ? sEl.GetInt64() : 0;
+                dllFiles.Add((p, sz));
+            }
+        }
+
+        if (dllFiles.Count == 0)
+        {
+            Console.WriteLine("İndirilecek uygun .dll dosyası bulunamadı.");
+            return 0;
+        }
+
+        int downloaded = 0, skipped = 0;
+        for (int i = 0; i < dllFiles.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (relPath, size) = dllFiles[i];
+            string fileName = Path.GetFileName(relPath);
+            string destPath = Path.Combine(targetDir, fileName);
+
+            if (File.Exists(destPath) && (size <= 0 || new FileInfo(destPath).Length == size))
+            {
+                skipped++;
+                continue;
+            }
+
+            string url = $"https://huggingface.co/{repo}/resolve/main/{Uri.EscapeDataString(relPath).Replace("%2F", "/")}";
+            if (!quiet) Console.WriteLine($"[{i + 1}/{dllFiles.Count}] İndiriliyor: {fileName} ({size / 1024.0 / 1024.0:F1} MB)...");
 
             string tmpPath = destPath + ".downloading";
             using (var resp = await http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, ct))
@@ -436,14 +708,14 @@ public static class CliRunner
                 resp.EnsureSuccessStatusCode();
                 await using var src = await resp.Content.ReadAsStreamAsync(ct);
                 await using var dst = File.Create(tmpPath);
-                await src.CopyToAsync(dst, 81920, ct);
+                await src.CopyToAsync(dst, ct);
             }
             if (File.Exists(destPath)) File.Delete(destPath);
             File.Move(tmpPath, destPath);
             downloaded++;
         }
 
-        if (!quiet) Console.WriteLine($"✓ Tamamlandı: {downloaded} indirildi, {skipped} zaten mevcut ({targetDir}).");
+        if (!quiet) Console.WriteLine($"Tamamlandı: {downloaded} DLL indirildi, {skipped} dosya zaten güncel ({targetDir}).");
         return 0;
     }
 
@@ -492,7 +764,10 @@ public static class CliRunner
         string modelPath = ResolveModelPath(args, expectAudio: false);
         var device = ResolveDevice(args);
         string backend = ResolveBackend(args);
-        int scale = ResolveIntOption(args, "--scale", "-s", "LAIU_SCALE", 4, 1, 8);
+        var modelItem = ModelCatalog.Classify(Path.GetFileName(modelPath), modelPath);
+        int scale = ModelCatalog.IsRestorationOrMattingModel(modelItem)
+            ? 1
+            : ResolveIntOption(args, "--scale", "-s", "LAIU_SCALE", 4, 1, 8);
         bool skipExisting = ResolveBool(args, "--skip-existing", "LAIU_SKIP_EXISTING");
         bool autoRename = ResolveBool(args, "--auto-rename", "LAIU_AUTO_RENAME");
         bool preserveMeta = !ResolveBool(args, "--no-meta", "LAIU_NO_META");
@@ -725,6 +1000,10 @@ public static class CliRunner
     {
         var dirs = new[]
         {
+            Path.Combine(AppContext.BaseDirectory, "models-onnx"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LocalAIUpscaler", "models-onnx"),
+            Path.Combine(Environment.CurrentDirectory, "models-onnx"),
+            Path.Combine(Environment.CurrentDirectory, "src", "main", "models-onnx"),
             Path.Combine(AppContext.BaseDirectory, "onnx"),
             Path.Combine(Environment.CurrentDirectory, "onnx")
         }.Distinct(StringComparer.OrdinalIgnoreCase);
@@ -765,7 +1044,7 @@ public static class CliRunner
         }
 
         if (models.Count > 0) return models[0].Path;
-        throw new FileNotFoundException("onnx/ klasöründe uygun ONNX modeli bulunamadı.");
+        throw new FileNotFoundException("models-onnx/ klasöründe uygun ONNX modeli bulunamadı.");
     }
 
     private static DeviceEnumerator.DeviceInfo ResolveDevice(string[] args)
@@ -788,7 +1067,7 @@ public static class CliRunner
     private static string ResolveBackend(string[] args) =>
         GetOption(args, "--backend", "-b")
         ?? Environment.GetEnvironmentVariable("LAIU_BACKEND")
-        ?? "DirectML";
+        ?? "TensorRT";
 
     private static string ResolveOutputDir(string[] args, string inputPath)
     {

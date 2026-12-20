@@ -607,10 +607,13 @@ public static unsafe class AudioProcessor
     private static AVSampleFormat SelectBestAudioSampleFormat(AVCodec* codec, string fmt, int bitDepth)
     {
         var supported = new List<AVSampleFormat>();
-        if (codec->sample_fmts != null)
+#pragma warning disable CS0618 // AVCodec.sample_fmts remains supported across FFmpeg 7.x/8.x runtimes
+        AVSampleFormat* sampleFmts = codec->sample_fmts;
+#pragma warning restore CS0618
+        if (sampleFmts != null)
         {
-            for (int i = 0; codec->sample_fmts[i] != AVSampleFormat.AV_SAMPLE_FMT_NONE; i++)
-                supported.Add(codec->sample_fmts[i]);
+            for (int i = 0; sampleFmts[i] != AVSampleFormat.AV_SAMPLE_FMT_NONE; i++)
+                supported.Add(sampleFmts[i]);
         }
 
         if (fmt == "wav")
@@ -718,8 +721,10 @@ public static unsafe class AudioProcessor
                 primarySession = LoadAudioSession(modelPath, device, chosenBackend, out usedBackend);
                 companionSession = TryLoadCompanionAudioSession(modelFile, modelDir, device, chosenBackend);
 
-                AppLogger.Info("Ses AI boru hattı başlatıldı: {0} [{1}] ({2} kanal, {3} -> 48000 Hz -> {4} Hz)",
-                    Path.GetFileName(modelPath), usedBackend, working48k.Length, rawDecoded.SampleRate, settings.TargetSampleRate);
+                AppLogger.Info("Ses AI boru hattı başlatıldı: {0}{1} [{2}] ({3} kanal, {4} -> 48000 Hz -> {5} Hz)",
+                    Path.GetFileName(modelPath),
+                    companionSession != null ? " + Eksekütör/Vokoder" : string.Empty,
+                    usedBackend, working48k.Length, rawDecoded.SampleRate, settings.TargetSampleRate);
 
                 string backendTag = usedBackend;
                 int chCount = working48k.Length;
@@ -747,8 +752,8 @@ public static unsafe class AudioProcessor
                         chProgress,
                         cancellationToken);
 
-                    // Preserve baseband energy balance and clean NaN/Inf values
-                    StabilizeChannelOutput(working48k[c], out48k[c], settings.HighFreqBlend);
+                    // Preserve original baseband & patch synthesized upper harmonics (BWE) or guard full-band restoration against screeching
+                    StabilizeChannelOutput(working48k[c], out48k[c], aiSampleRate, modelFile, settings.HighFreqBlend);
                 }
 
                 return out48k;
@@ -809,31 +814,96 @@ public static unsafe class AudioProcessor
         {
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
             ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-            EnableMemoryPattern = false
+            EnableMemoryPattern = true
         };
 
-        bool wantCpu = string.Equals(backend, "CPU", StringComparison.OrdinalIgnoreCase)
-                    || device.DeviceType == DeviceEnumerator.DeviceType.CPU;
+        bool isOpenVino = string.Equals(backend, "OpenVINO", StringComparison.OrdinalIgnoreCase);
+        bool wantPlainCpu = string.Equals(backend, "CPU", StringComparison.OrdinalIgnoreCase)
+                         || (device.DeviceType == DeviceEnumerator.DeviceType.CPU && !isOpenVino);
 
-        if (!wantCpu)
+        if (!wantPlainCpu)
         {
             try
             {
-                if (string.Equals(backend, "OpenVINO", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(backend, "TensorRT", StringComparison.OrdinalIgnoreCase))
                 {
-                    string ovId = !string.IsNullOrEmpty(device.OvDeviceId) ? device.OvDeviceId : "GPU";
-                    opts.AppendExecutionProvider_OpenVINO(ovId);
-                    var ovSess = new InferenceSession(modelPath, opts);
-                    activeBackend = $"OpenVINO ({ovId})";
-                    return ovSess;
+                    string trtCacheDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "LocalAIUpscaler",
+                        "trt_cache");
+                    Directory.CreateDirectory(trtCacheDir);
+                    using var trtOpts = new OrtTensorRTProviderOptions();
+                    trtOpts.UpdateOptions(new Dictionary<string, string>
+                    {
+                        ["device_id"] = "0",
+                        ["trt_engine_cache_enable"] = "1",
+                        ["trt_engine_cache_path"] = trtCacheDir,
+                        ["trt_timing_cache_enable"] = "1",
+                        ["trt_timing_cache_path"] = trtCacheDir
+                    });
+                    opts.AppendExecutionProvider_Tensorrt(trtOpts);
+                    opts.AppendExecutionProvider_CUDA(0);
+                    var trtSess = new InferenceSession(modelPath, opts);
+                    activeBackend = "TensorRT (NVIDIA GPU #0)";
+                    return trtSess;
                 }
-                else if (device.DeviceType == DeviceEnumerator.DeviceType.dGPU || device.DeviceType == DeviceEnumerator.DeviceType.iGPU)
+                else if (string.Equals(backend, "CUDA", StringComparison.OrdinalIgnoreCase))
                 {
-                    int idx = Math.Max(0, device.DxgiIndex);
-                    opts.AppendExecutionProvider_DML(idx);
-                    var dmlSess = new InferenceSession(modelPath, opts);
-                    activeBackend = $"DirectML (GPU #{idx})";
-                    return dmlSess;
+                    opts.AppendExecutionProvider_CUDA(0);
+                    var cudaSess = new InferenceSession(modelPath, opts);
+                    activeBackend = "CUDA (NVIDIA GPU #0)";
+                    return cudaSess;
+                }
+                else if (string.Equals(backend, "ROCm", StringComparison.OrdinalIgnoreCase))
+                {
+                    opts.AppendExecutionProvider_ROCm(0);
+                    var rocmSess = new InferenceSession(modelPath, opts);
+                    activeBackend = "ROCm (AMD GPU #0)";
+                    return rocmSess;
+                }
+                else if (string.Equals(backend, "QNN", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool preferGpu = device.DeviceType is DeviceEnumerator.DeviceType.iGPU or DeviceEnumerator.DeviceType.dGPU;
+                    string backendDll = preferGpu ? "QnnGpu.dll" : "QnnHtp.dll";
+                    var qnnOpts = new Dictionary<string, string> { ["backend_path"] = backendDll };
+                    if (!preferGpu) qnnOpts["htp_performance_mode"] = "burst";
+                    opts.AppendExecutionProvider("QNN", qnnOpts);
+                    var qnnSess = new InferenceSession(modelPath, opts);
+                    activeBackend = preferGpu ? "QNN (Adreno GPU)" : "QNN (Hexagon NPU)";
+                    return qnnSess;
+                }
+                else if (isOpenVino || device.DeviceType == DeviceEnumerator.DeviceType.NPU)
+                {
+                    if (OpenVinoEpManager.TryAppendOpenVinoProvider(opts, device, out var ovLabel, out var ovErr))
+                    {
+                        var ovSess = new InferenceSession(modelPath, opts);
+                        activeBackend = ovLabel;
+                        return ovSess;
+                    }
+                    AppLogger.Warn("Ses modelinde OpenVINO Plugin EP eklenemedi ({0}): {1}", Path.GetFileName(modelPath), ovErr ?? "Bilinmeyen hata");
+                }
+                else if (device.VendorId == 0x10DE)
+                {
+                    opts.AppendExecutionProvider_CUDA(0);
+                    var cudaSess = new InferenceSession(modelPath, opts);
+                    activeBackend = "CUDA (NVIDIA GPU #0)";
+                    return cudaSess;
+                }
+                else if (device.VendorId == 0x8086)
+                {
+                    if (OpenVinoEpManager.TryAppendOpenVinoProvider(opts, device, out var ovLabel, out _))
+                    {
+                        var ovSess = new InferenceSession(modelPath, opts);
+                        activeBackend = ovLabel;
+                        return ovSess;
+                    }
+                }
+                else if (device.VendorId == 0x1002)
+                {
+                    opts.AppendExecutionProvider_ROCm(0);
+                    var rocmSess = new InferenceSession(modelPath, opts);
+                    activeBackend = "ROCm (AMD GPU #0)";
+                    return rocmSess;
                 }
             }
             catch (Exception ex)
@@ -915,13 +985,15 @@ public static unsafe class AudioProcessor
 
     private static float[] RunApBwe48k(float[] input48k, InferenceSession session, IProgress<double> progress, CancellationToken ct)
     {
-        // ap_bwe_8k_48k / ap_bwe_12k_48k: mag_nb [1, 513, 12601], pha_nb [1, 513, 12601] -> nFft=1024, 513 bins
+        // ap_bwe_8k_48k / ap_bwe_12k_48k: mag_nb [1, 513, 12601], pha_nb [1, 513, 12601] -> nFft=1024, winSize=320, hop=80
         const int nFft = 1024;
+        const int winSize = 320;
         const int hop = 80;
         const int fixedT = 12601;
         const int bins = 513;
 
-        var stft = AudioDsp.ComputeStft(input48k, nFft, hop, centerPad: true);
+        float[] apBweWindow = AudioDsp.CreateZeroPaddedPeriodicHannWindow(nFft, winSize);
+        var stft = AudioDsp.ComputeStft(input48k, nFft, hop, centerPad: true, customWindow: apBweWindow);
         int totalFrames = stft.NumFrames;
         float[] outReal = new float[totalFrames * bins];
         float[] outImag = new float[totalFrames * bins];
@@ -952,7 +1024,8 @@ public static unsafe class AudioProcessor
                     float im = stft.Imag[row + b];
                     float mag = MathF.Sqrt(re * re + im * im);
                     float pha = MathF.Atan2(im, re);
-                    magIn[0, b, t] = MathF.Log(MathF.Max(1e-7f, mag));
+                    // Official AP-BWE operates on linear STFT magnitude; 0-padding is true silence.
+                    magIn[0, b, t] = mag;
                     phaIn[0, b, t] = pha;
                 }
             }
@@ -967,6 +1040,23 @@ public static unsafe class AudioProcessor
             var magOut = res.First(r => r.Name == "mag_wb").AsTensor<float>();
             var phaOut = res.First(r => r.Name == "pha_wb").AsTensor<float>();
 
+            // Detect whether this ONNX export outputs linear magnitude (standard AP-BWE) or log-magnitude
+            int negCount = 0, sampleCount = 0;
+            int stepT = Math.Max(1, validT / 32);
+            for (int t = 0; t < validT; t += stepT)
+            {
+                for (int b = 0; b < bins; b += 8)
+                {
+                    float v = magOut[0, b, t];
+                    if (float.IsFinite(v))
+                    {
+                        sampleCount++;
+                        if (v < -0.5f) negCount++;
+                    }
+                }
+            }
+            bool isLogMagOutput = sampleCount > 0 && negCount > sampleCount / 3;
+
             for (int t = 0; t < validT; t++)
             {
                 float w = (totalChunks == 1) ? 1f : 0.5f * (1f - MathF.Cos(MathF.PI * MathF.Min(1f, MathF.Min(t + 1, validT - t) / 128f)));
@@ -977,8 +1067,12 @@ public static unsafe class AudioProcessor
 
                 for (int b = 0; b < bins; b++)
                 {
-                    float logM = magOut[0, b, t];
-                    float m = float.IsFinite(logM) ? MathF.Exp(Math.Clamp(logM, -16f, 8f)) : 0f;
+                    float rawM = magOut[0, b, t];
+                    float m = !float.IsFinite(rawM)
+                        ? 0f
+                        : (isLogMagOutput
+                            ? MathF.Exp(Math.Clamp(rawM, -16f, 6f))
+                            : Math.Clamp(rawM, 0f, 512f));
                     float p = phaOut[0, b, t];
                     if (!float.IsFinite(p)) p = 0f;
                     outReal[row + b] += m * MathF.Cos(p) * w;
@@ -1000,7 +1094,7 @@ public static unsafe class AudioProcessor
             }
         }
 
-        return AudioDsp.ComputeIstft(outReal, outImag, totalFrames, nFft, hop, input48k.Length, centerPad: true);
+        return AudioDsp.ComputeIstft(outReal, outImag, totalFrames, nFft, hop, input48k.Length, centerPad: true, customWindow: apBweWindow);
     }
 
     private static float[] RunMossFormer2Sr48k(float[] input48k, int sr, InferenceSession session, IProgress<double> progress, CancellationToken ct)
@@ -1033,7 +1127,7 @@ public static unsafe class AudioProcessor
             Array.Copy(input48k, startS, slice, 0, copyLen);
 
             var stft = AudioDsp.ComputeStft(slice, nFft, hop, centerPad: true);
-            melTensor.Buffer.Span.Clear();
+            melTensor.Buffer.Span.Fill(MathF.Log(1e-5f));
 
             int framesToFill = Math.Min(fixedFrames, stft.NumFrames);
             for (int t = 0; t < framesToFill; t++)
@@ -1083,23 +1177,26 @@ public static unsafe class AudioProcessor
     {
         // analysis: sp [1, 1, T, 1025] -> mel [1, 1, T, 128]
         // vocoder: mel [1, 1, T, 128] -> wav [1, 1, N]
+        // VoiceFixer operates natively at 44.1 kHz (nFft=2048, hop=441 = 10ms)
+        const int nativeSr = 44100;
         const int nFft = 2048;
         const int hop = 441;
         const int bins = 1025;
-        int chunkSamples = 48000 * 6; // 6s chunks
+        float[] input44k = AudioDsp.ResampleMono(input48k, sr, nativeSr);
+        int chunkSamples = nativeSr * 6; // 6s chunks
         int stepSamples = chunkSamples - 4096;
-        int totalChunks = Math.Max(1, (int)Math.Ceiling(input48k.Length / (double)stepSamples));
+        int totalChunks = Math.Max(1, (int)Math.Ceiling(input44k.Length / (double)stepSamples));
 
-        float[] outAcc = new float[input48k.Length];
-        float[] weightAcc = new float[input48k.Length];
+        float[] outAcc = new float[input44k.Length];
+        float[] weightAcc = new float[input44k.Length];
 
         for (int ci = 0; ci < totalChunks; ci++)
         {
             ct.ThrowIfCancellationRequested();
             int startS = ci * stepSamples;
-            int copyLen = Math.Min(chunkSamples, input48k.Length - startS);
+            int copyLen = Math.Min(chunkSamples, input44k.Length - startS);
             float[] slice = new float[copyLen];
-            Array.Copy(input48k, startS, slice, 0, copyLen);
+            Array.Copy(input44k, startS, slice, 0, copyLen);
 
             var stft = AudioDsp.ComputeStft(slice, nFft, hop, centerPad: true);
             int paddedT = ((stft.NumFrames + 7) / 8) * 8;
@@ -1139,9 +1236,9 @@ public static unsafe class AudioProcessor
         }
 
         for (int i = 0; i < outAcc.Length; i++)
-            outAcc[i] = weightAcc[i] > 1e-6f ? outAcc[i] / weightAcc[i] : input48k[i];
+            outAcc[i] = weightAcc[i] > 1e-6f ? outAcc[i] / weightAcc[i] : input44k[i];
 
-        return outAcc;
+        return AudioDsp.ResampleMono(outAcc, nativeSr, sr, targetLength: input48k.Length);
     }
 
     private static float[] RunHushSpectral(float[] input48k, InferenceSession session, IProgress<double> progress, CancellationToken ct)
@@ -1199,11 +1296,13 @@ public static unsafe class AudioProcessor
     private static float[] RunDpdfNet(float[] input48k, string modelFile, InferenceSession session, IProgress<double> progress, CancellationToken ct)
     {
         bool is48kHr = modelFile.Contains("48khz");
+        int nativeSr = is48kHr ? 48000 : 16000;
         int nFft = is48kHr ? 960 : 320;
         int hop = nFft / 2;
         int bins = nFft / 2 + 1;
 
-        var stft = AudioDsp.ComputeStft(input48k, nFft, hop, centerPad: true);
+        float[] workIn = is48kHr ? input48k : AudioDsp.ResampleMono(input48k, 48000, nativeSr);
+        var stft = AudioDsp.ComputeStft(workIn, nFft, hop, centerPad: true);
         float[] outR = new float[stft.NumFrames * bins];
         float[] outI = new float[stft.NumFrames * bins];
 
@@ -1248,7 +1347,8 @@ public static unsafe class AudioProcessor
                 progress.Report((t + 1.0) / stft.NumFrames);
         }
 
-        return AudioDsp.ComputeIstft(outR, outI, stft.NumFrames, nFft, hop, input48k.Length, centerPad: true);
+        float[] outNative = AudioDsp.ComputeIstft(outR, outI, stft.NumFrames, nFft, hop, workIn.Length, centerPad: true);
+        return is48kHr ? outNative : AudioDsp.ResampleMono(outNative, nativeSr, 48000, targetLength: input48k.Length);
     }
 
     private static float[] RunDenoiserCore(float[] input48k, InferenceSession session, IProgress<double> progress, CancellationToken ct)
@@ -1466,14 +1566,14 @@ public static unsafe class AudioProcessor
                 for (int b = 0; b < bins; b++)
                     e += melFb[m, b] * MathF.Sqrt(stft.Real[row + b] * stft.Real[row + b] + stft.Imag[row + b] * stft.Imag[row + b]);
                 cond[0, t, m] = MathF.Log((float)Math.Max(1e-5, e));
-                // Deterministic light noise seed
+                // Flow matching prior x_0 ~ N(0, I)
                 double u1 = Math.Max(1e-7, rnd.NextDouble());
                 double u2 = rnd.NextDouble();
-                x[0, t, m] = (float)(Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2.0 * Math.PI * u2) * 0.15 + cond[0, t, m] * 0.85);
+                x[0, t, m] = (float)(Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Cos(2.0 * Math.PI * u2));
             }
         }
 
-        const int eulerSteps = 6;
+        const int eulerSteps = 12;
         float dt = 1f / eulerSteps;
         var timeTen = new DenseTensor<float>(new[] { 1 });
         for (int step = 0; step < eulerSteps; step++)
@@ -1490,16 +1590,23 @@ public static unsafe class AudioProcessor
             var vel = velDense.Buffer.Span;
             var xSpan = x.Buffer.Span;
             for (int k = 0; k < xSpan.Length && k < vel.Length; k++)
-                xSpan[k] += vel[k] * dt;
+            {
+                float v = vel[k];
+                if (float.IsFinite(v))
+                    xSpan[k] = Math.Clamp(xSpan[k] + v * dt, -20f, 10f);
+            }
 
             progress.Report(0.75 * (step + 1) / eulerSteps);
         }
 
-        // BigVGAN [1, 256, T]
+        // BigVGAN [1, 256, T] with safe log-mel bounds to prevent vocoder oscillation
         var melBg = new DenseTensor<float>(new[] { 1, nMels, T });
         for (int t = 0; t < T; t++)
             for (int m = 0; m < nMels; m++)
-                melBg[0, m, t] = x[0, t, m];
+            {
+                float mv = x[0, t, m];
+                melBg[0, m, t] = float.IsFinite(mv) ? Math.Clamp(mv, -12f, 2f) : cond[0, t, m];
+            }
 
         using var vocRes = bigvgan.Run(new[] { NamedOnnxValue.CreateFromTensor("mel", melBg) });
         var vocDense = ToDense(vocRes.First().AsTensor<float>());
@@ -1559,26 +1666,98 @@ public static unsafe class AudioProcessor
     private static DenseTensor<float> ToDense(Tensor<float> tensor) =>
         tensor as DenseTensor<float> ?? tensor.ToDenseTensor();
 
-    private static void StabilizeChannelOutput(float[] dry48k, float[] wet48k, float blend)
+    private static bool IsBandwidthExtensionModel(string modelFileLower) =>
+        modelFileLower.StartsWith("ap_bwe_")
+        || modelFileLower.StartsWith("mossformer2_sr")
+        || modelFileLower == "flowfield.onnx"
+        || modelFileLower == "backbone.onnx"
+        || modelFileLower.StartsWith("feature_extractor.int8");
+
+    private static float? GetNominalModelCutoffHz(string modelFileLower)
     {
+        if (modelFileLower.Contains("ap_bwe_8k")) return 8000f;
+        if (modelFileLower.Contains("ap_bwe_12k")) return 12000f;
+        return null; // Auto-detect from input spectrum
+    }
+
+    private static void StabilizeChannelOutput(float[] dry48k, float[] wet48k, int sampleRate, string modelFileLower, float blend)
+    {
+        int n = Math.Min(dry48k.Length, wet48k.Length);
+        if (n == 0) return;
+
+        int badSamples = 0;
+        for (int i = 0; i < n; i++)
+        {
+            float v = wet48k[i];
+            if (!float.IsFinite(v) || MathF.Abs(v) > 4.0f)
+                badSamples++;
+        }
+
         float dryRms = AudioDsp.ComputeRms(dry48k);
         float wetRms = AudioDsp.ComputeRms(wet48k);
 
-        if (wetRms > 1e-6f && dryRms > 1e-6f)
+        // Guard against exploding/corrupted model output (screeching / NaN overflow)
+        bool isCorrupted = badSamples > n * 0.25 || wetRms <= 1e-7f || (dryRms > 1e-5f && wetRms > dryRms * 25.0f);
+        if (isCorrupted)
         {
-            float matchGain = Math.Clamp(dryRms / wetRms, 0.25f, 4.0f);
-            float dryWeight = Math.Clamp(1.0f - blend, 0f, 1f);
-            float wetWeight = 1.0f - dryWeight;
-
-            for (int i = 0; i < wet48k.Length; i++)
-            {
-                float wVal = float.IsFinite(wet48k[i]) ? wet48k[i] * matchGain : dry48k[i];
-                wet48k[i] = Math.Clamp(dryWeight * dry48k[i] + wetWeight * wVal, -1.5f, 1.5f);
-            }
+            Array.Copy(dry48k, wet48k, n);
+            return;
         }
-        else
+
+        // Clean isolated NaN/Inf spikes before spectral crossover or full-band blending
+        for (int i = 0; i < n; i++)
         {
-            Array.Copy(dry48k, wet48k, Math.Min(dry48k.Length, wet48k.Length));
+            if (!float.IsFinite(wet48k[i]))
+                wet48k[i] = dry48k[i];
+            else
+                wet48k[i] = Math.Clamp(wet48k[i], -4.0f, 4.0f);
+        }
+
+        // Bandwidth-Extension / Audio-SR models: preserve 100% of untouched original baseband and patch
+        // only the synthesized upper harmonics above the detected cutoff with per-frame anti-screech ceiling.
+        if (IsBandwidthExtensionModel(modelFileLower))
+        {
+            float[] patched = AudioDsp.PatchHighFrequenciesSpectral(
+                dry48k,
+                wet48k,
+                sampleRate,
+                highFreqBlend: blend,
+                maxModelCutoffHz: GetNominalModelCutoffHz(modelFileLower));
+            Array.Copy(patched, wet48k, Math.Min(n, patched.Length));
+            return;
+        }
+
+        // Full-band restoration/denoising models: apply per-window RMS envelope guard against screeching bursts
+        float globalGain = (dryRms > 1e-6f && wetRms > 1e-6f) ? Math.Clamp(dryRms / wetRms, 0.5f, 1.5f) : 1.0f;
+        float dryWeight = Math.Clamp(1.0f - blend, 0f, 1f);
+        float wetWeight = 1.0f - dryWeight;
+
+        const int winLen = 512;
+        for (int start = 0; start < n; start += winLen)
+        {
+            int len = Math.Min(winLen, n - start);
+            double dSq = 0.0, wSq = 0.0;
+            for (int i = 0; i < len; i++)
+            {
+                float d = dry48k[start + i];
+                float w = wet48k[start + i] * globalGain;
+                dSq += d * d;
+                wSq += w * w;
+            }
+            float dWinRms = MathF.Sqrt((float)(dSq / len));
+            float wWinRms = MathF.Sqrt((float)(wSq / len));
+
+            // If this local window explodes > 3.5x above dry RMS, clamp its gain to prevent screaming spikes
+            float localAtten = (dWinRms > 1e-5f && wWinRms > dWinRms * 3.5f)
+                ? (dWinRms * 1.5f) / Math.Max(1e-6f, wWinRms)
+                : 1.0f;
+            float effGain = globalGain * localAtten;
+
+            for (int i = 0; i < len; i++)
+            {
+                float wVal = wet48k[start + i] * effGain;
+                wet48k[start + i] = Math.Clamp(dryWeight * dry48k[start + i] + wetWeight * wVal, -1.0f, 1.0f);
+            }
         }
     }
 }

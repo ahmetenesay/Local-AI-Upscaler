@@ -1,5 +1,7 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 
@@ -12,13 +14,20 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
     private string _outputName = "output";
     private DeviceEnumerator.DeviceInfo? _currentDevice;
     private ModelTensorSpec _modelSpec = new();
+    private string? _loadedModelPath;
+    private string _preferredBackend = "TensorRT";
+    private int _nanRecoveryStage; // 0 = normal DML, 1 = DML no-metacommands, 2 = CPU fallback
     private int? _runtimeMaxTileCap;
+    private bool _runtimeDisableBatching;
     private (int TileSize, int TilePad)? _lockedVideoTileConfig;
     private (int TileSize, int TilePad)? _lockedImageTileConfig;
+    private List<PinnedRingSlot>? _cachedRingSlots;
+    private (int BatchSize, int AlignedW, int AlignedH, int ModelScale, int RingDepth, bool UseFp16, string ModelName) _cachedRingKey;
 
     public bool IsLoaded => _session != null;
     public DeviceEnumerator.DeviceInfo? CurrentDevice => _currentDevice;
     public ModelTensorSpec CurrentSpec => _modelSpec;
+    public bool IsMattingModel => _modelSpec.TaskKind == ModelTaskKind.AlphaMatting;
     public string ActiveBackendName { get; private set; } = "None";
 
     public ModelInfo? GetModelInfo()
@@ -43,25 +52,46 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
     /// <summary>
     /// Loads the ONNX model on the selected backend (DirectML / OpenVINO / CPU) and device.
     /// </summary>
-    public void LoadModel(DeviceEnumerator.DeviceInfo device, string modelPath, string preferredBackend = "DirectML")
+    public void LoadModel(DeviceEnumerator.DeviceInfo device, string modelPath, string preferredBackend = "TensorRT")
     {
         AppLogger.Section("Model Yükleme");
         DisposeSession();
         _currentDevice = device;
+        _loadedModelPath = modelPath;
+        _preferredBackend = preferredBackend;
+        _nanRecoveryStage = 0;
         _runtimeMaxTileCap = null;
+        _runtimeDisableBatching = false;
         _lockedVideoTileConfig = null;
         _lockedImageTileConfig = null;
 
         var sw = AppLogger.StartTimer("Model yükleme");
 
         if (string.Equals(preferredBackend, "CPU", StringComparison.OrdinalIgnoreCase) ||
-            device.DeviceType == DeviceEnumerator.DeviceType.CPU)
+            (device.DeviceType == DeviceEnumerator.DeviceType.CPU &&
+             !string.Equals(preferredBackend, "OpenVINO", StringComparison.OrdinalIgnoreCase)))
         {
             LoadOnCpu(modelPath);
+        }
+        else if (string.Equals(preferredBackend, "TensorRT", StringComparison.OrdinalIgnoreCase))
+        {
+            LoadWithTensorRt(device, modelPath);
+        }
+        else if (string.Equals(preferredBackend, "CUDA", StringComparison.OrdinalIgnoreCase))
+        {
+            LoadWithCuda(device, modelPath);
         }
         else if (string.Equals(preferredBackend, "OpenVINO", StringComparison.OrdinalIgnoreCase))
         {
             LoadWithOpenVino(device, modelPath);
+        }
+        else if (string.Equals(preferredBackend, "ROCm", StringComparison.OrdinalIgnoreCase))
+        {
+            LoadWithRocm(device, modelPath);
+        }
+        else if (string.Equals(preferredBackend, "QNN", StringComparison.OrdinalIgnoreCase))
+        {
+            LoadWithQnn(device, modelPath);
         }
         else if (device.DeviceType == DeviceEnumerator.DeviceType.NPU)
         {
@@ -79,7 +109,176 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
         AppLogger.Info("Model giriş: '{0}', çıkış: '{1}', Aktif Arka Uç: {2}", _inputName, _outputName, ActiveBackendName);
     }
 
-    private void LoadWithOpenVino(DeviceEnumerator.DeviceInfo device, string modelPath)
+    /// <summary>
+    /// When true (or when LAIU_TRT_REBUILD_CACHE=1 is set), deletes the target model's
+    /// TensorRT engine cache before loading so a fresh engine is rebuilt.
+    /// </summary>
+    public static bool ForceRebuildTrtCache { get; set; }
+
+    private static string SanitizeCacheToken(string raw)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var chars = raw.Select(c => invalid.Contains(c) || c == ' ' ? '_' : c).ToArray();
+        return new string(chars);
+    }
+
+    private static string GetTrtCacheRoot() => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "LocalAIUpscaler",
+        "trt_cache");
+
+    private static (string TimingDir, string EngineDir) GetTrtCacheDirs(DeviceEnumerator.DeviceInfo device, string modelPath)
+    {
+        string ortVer = typeof(InferenceSession).Assembly.GetName().Version?.ToString() ?? "unknown";
+        string gpuKey = SanitizeCacheToken($"{ortVer}_{device.Name}");
+        string timingDir = Path.Combine(GetTrtCacheRoot(), gpuKey);
+
+        var fi = new FileInfo(modelPath);
+        long size = fi.Exists ? fi.Length : 0;
+        long mtime = fi.Exists ? fi.LastWriteTimeUtc.Ticks : 0;
+        string modelKey = SanitizeCacheToken($"{Path.GetFileNameWithoutExtension(modelPath)}_{size}_{mtime}");
+        string engineDir = Path.Combine(timingDir, "models", modelKey);
+        return (timingDir, engineDir);
+    }
+
+    public static void InvalidateTrtCacheForModel(DeviceEnumerator.DeviceInfo? device, string? modelPath)
+    {
+        if (device == null || string.IsNullOrEmpty(modelPath)) return;
+        try
+        {
+            var (_, engineDir) = GetTrtCacheDirs(device, modelPath);
+            if (Directory.Exists(engineDir))
+            {
+                Directory.Delete(engineDir, recursive: true);
+                AppLogger.Info("TensorRT engine cache sıfırlandı: {0}", engineDir);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Debug("TensorRT model cache silinemedi: {0}", ex.Message);
+        }
+    }
+
+    public static int ClearAllTrtCache()
+    {
+        int removed = 0;
+        try
+        {
+            string root = GetTrtCacheRoot();
+            if (!Directory.Exists(root)) return 0;
+            foreach (var f in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            {
+                try { File.Delete(f); removed++; } catch { }
+            }
+            foreach (var d in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories).OrderByDescending(x => x.Length))
+            {
+                try { Directory.Delete(d, recursive: false); } catch { }
+            }
+            AppLogger.Info("Tüm TensorRT cache temizlendi ({0} dosya silindi).", removed);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Debug("TensorRT cache temizleme hatası: {0}", ex.Message);
+        }
+        return removed;
+    }
+
+    private static bool IsEnvFlagEnabled(string name)
+    {
+        string? val = Environment.GetEnvironmentVariable(name);
+        return string.Equals(val, "1", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(val, "true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void LoadWithTensorRt(DeviceEnumerator.DeviceInfo device, string modelPath)
+    {
+        try
+        {
+            bool disableCache = IsEnvFlagEnabled("LAIU_TRT_NO_CACHE");
+            bool rebuildCache = ForceRebuildTrtCache || IsEnvFlagEnabled("LAIU_TRT_REBUILD_CACHE");
+            var (timingDir, engineDir) = GetTrtCacheDirs(device, modelPath);
+
+            if (!disableCache)
+            {
+                if (rebuildCache && Directory.Exists(engineDir))
+                {
+                    try
+                    {
+                        Directory.Delete(engineDir, recursive: true);
+                        AppLogger.Info("TensorRT Cache Override: mevcut engine cache silindi, yeniden derlenecek.");
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLogger.Warn("TensorRT engine cache silinemedi ({0}), devam ediliyor.", ex.Message);
+                    }
+                }
+                Directory.CreateDirectory(timingDir);
+                Directory.CreateDirectory(engineDir);
+            }
+
+            string cacheModeLabel = disableCache
+                ? "Engine Cache KAPALI (LAIU_TRT_NO_CACHE)"
+                : (rebuildCache ? "Engine Cache OVERRIDE / Yeniden Derleme" : "Engine Cache aktif");
+            AppLogger.Info("TensorRT (NVIDIA GPU #0) ile model yükleniyor ({0}): {1}", cacheModeLabel, device.Name);
+
+            var options = CreateSessionOptions(forDirectMl: false);
+            using var trtOptions = new OrtTensorRTProviderOptions();
+            var optsDict = new Dictionary<string, string>
+            {
+                ["device_id"] = "0"
+            };
+            if (!disableCache)
+            {
+                optsDict["trt_engine_cache_enable"] = "1";
+                optsDict["trt_engine_cache_path"] = engineDir;
+                optsDict["trt_timing_cache_enable"] = "1";
+                optsDict["trt_timing_cache_path"] = timingDir;
+            }
+            trtOptions.UpdateOptions(optsDict);
+            options.AppendExecutionProvider_Tensorrt(trtOptions);
+            options.AppendExecutionProvider_CUDA(0);
+            _session = new InferenceSession(modelPath, options);
+            ActiveBackendName = "TensorRT (NVIDIA GPU #0)";
+            return;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("TensorRT başarısız ({0}), CUDA fallback deneniyor...", ex.Message);
+        }
+
+        LoadWithCuda(device, modelPath);
+    }
+
+    private void LoadWithCuda(DeviceEnumerator.DeviceInfo device, string modelPath)
+    {
+        try
+        {
+            AppLogger.Info("CUDA (NVIDIA GPU #0) ile model yükleniyor: {0}", device.Name);
+            var options = CreateSessionOptions(forDirectMl: false);
+            options.AppendExecutionProvider_CUDA(0);
+            _session = new InferenceSession(modelPath, options);
+            ActiveBackendName = "CUDA (NVIDIA GPU #0)";
+            return;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("CUDA başarısız ({0}), CPU fallback deneniyor...", ex.Message);
+        }
+
+        LoadOnCpu(modelPath);
+    }
+
+    private static bool RequiresOpenVinoFp32(string modelPath, DeviceEnumerator.DeviceInfo device)
+    {
+        if (device.DeviceType is DeviceEnumerator.DeviceType.NPU or DeviceEnumerator.DeviceType.CPU)
+            return false;
+
+        string fn = Path.GetFileName(modelPath).ToLowerInvariant();
+        return fn.Contains("dat") || fn.Contains("hat") || fn.Contains("schat") ||
+               fn.Contains("swinir") || fn.Contains("scunet");
+    }
+
+    private void LoadWithOpenVino(DeviceEnumerator.DeviceInfo device, string modelPath, bool forceFp32 = false)
     {
         string ovDevice = !string.IsNullOrEmpty(device.OvDeviceId) ? device.OvDeviceId : device.DeviceType switch
         {
@@ -88,28 +287,80 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
             _ => "GPU"
         };
 
+        bool useFp32 = forceFp32 || RequiresOpenVinoFp32(modelPath, device);
+
         try
         {
-            AppLogger.Info("OpenVINO ({0}) ile model yükleniyor...", ovDevice);
-            var options = CreateSessionOptions();
-            options.AppendExecutionProvider_OpenVINO(ovDevice);
+            AppLogger.Info("OpenVINO Plugin EP ({0}{1}) ile model yükleniyor: {2}",
+                ovDevice, useFp32 ? " • FP32" : "", device.Name);
+            var options = CreateSessionOptions(forDirectMl: false);
+            if (OpenVinoEpManager.TryAppendOpenVinoProvider(options, device, out var resolvedLabel, out var ovErr, forceFp32: useFp32))
+            {
+                _session = new InferenceSession(modelPath, options);
+                ActiveBackendName = resolvedLabel;
+                return;
+            }
+            AppLogger.Warn("OpenVINO Plugin EP ({0}) eklenemedi: {1}", ovDevice, ovErr ?? "Bilinmeyen hata");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("OpenVINO Plugin EP ({0}) oturum oluşturma başarısız ({1}), CPU fallback deneniyor...", ovDevice, ex.Message);
+        }
+
+        LoadOnCpu(modelPath);
+    }
+
+    private void LoadWithRocm(DeviceEnumerator.DeviceInfo device, string modelPath)
+    {
+        try
+        {
+            AppLogger.Info("ROCm (AMD GPU #0) ile model yükleniyor: {0}", device.Name);
+            var options = CreateSessionOptions(forDirectMl: false);
+            options.AppendExecutionProvider_ROCm(0);
             _session = new InferenceSession(modelPath, options);
-            ActiveBackendName = $"OpenVINO ({ovDevice})";
+            ActiveBackendName = "ROCm (AMD GPU #0)";
             return;
         }
         catch (Exception ex)
         {
-            AppLogger.Warn("OpenVINO ({0}) başarısız ({1}), DirectML/CPU fallback deneniyor...", ovDevice, ex.Message);
+            AppLogger.Warn("ROCm başarısız ({0}), CPU fallback deneniyor...", ex.Message);
         }
 
-        if (device.DeviceType != DeviceEnumerator.DeviceType.CPU)
+        LoadOnCpu(modelPath);
+    }
+
+    private void LoadWithQnn(DeviceEnumerator.DeviceInfo device, string modelPath)
+    {
+        bool preferGpu = device.DeviceType is DeviceEnumerator.DeviceType.iGPU or DeviceEnumerator.DeviceType.dGPU;
+        string[] backends = preferGpu ? new[] { "QnnGpu.dll", "QnnHtp.dll" } : new[] { "QnnHtp.dll", "QnnGpu.dll" };
+
+        foreach (string backendDll in backends)
         {
-            LoadOnGpu(device, modelPath);
+            string tag = backendDll.Contains("Htp", StringComparison.OrdinalIgnoreCase) ? "Hexagon NPU" : "Adreno GPU";
+            try
+            {
+                AppLogger.Info("Qualcomm QNN ({0} — {1}) ile model yükleniyor: {2}", tag, backendDll, device.Name);
+                var options = CreateSessionOptions(forDirectMl: false);
+                var qnnOpts = new Dictionary<string, string>
+                {
+                    ["backend_path"] = backendDll
+                };
+                if (backendDll.Contains("Htp", StringComparison.OrdinalIgnoreCase))
+                {
+                    qnnOpts["htp_performance_mode"] = "burst";
+                }
+                options.AppendExecutionProvider("QNN", qnnOpts);
+                _session = new InferenceSession(modelPath, options);
+                ActiveBackendName = $"QNN ({tag})";
+                return;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("Qualcomm QNN ({0}) başarısız: {1}", tag, ex.Message);
+            }
         }
-        else
-        {
-            LoadOnCpu(modelPath);
-        }
+
+        LoadOnCpu(modelPath);
     }
 
     private void LoadOnCpu(string modelPath)
@@ -127,50 +378,18 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
 
         try
         {
-            var ortEnv = OrtEnv.Instance();
-            var epDevices = ortEnv.GetEpDevices();
-            var npuDevices = epDevices
-                .Where(d => d.EpName == "DmlExecutionProvider" && d.HardwareDevice.Type == OrtHardwareDeviceType.NPU)
-                .ToList();
-
-            if (npuDevices.Count > 0)
+            var options = CreateSessionOptions(forDirectMl: false);
+            if (OpenVinoEpManager.TryAppendOpenVinoProvider(options, device, out var resolvedLabel, out var ovErr))
             {
-                var options = CreateSessionOptions();
-                options.AppendExecutionProvider(ortEnv, new[] { npuDevices[0] }, null);
                 _session = new InferenceSession(modelPath, options);
-                ActiveBackendName = "DirectML (NPU)";
+                ActiveBackendName = resolvedLabel;
                 return;
             }
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Debug("GetEpDevices hatası: {0}", ex.Message);
-        }
-
-        try
-        {
-            var options = CreateSessionOptions();
-            options.AppendExecutionProvider_OpenVINO("NPU");
-            _session = new InferenceSession(modelPath, options);
-            ActiveBackendName = "OpenVINO (NPU)";
-            return;
+            AppLogger.Warn("OpenVINO Plugin EP NPU kullanılamadı: {0}", ovErr ?? "Bilinmeyen hata");
         }
         catch (Exception openvinoEx)
         {
             AppLogger.Warn("OpenVINO NPU başarısız: {0}", openvinoEx.Message);
-        }
-
-        try
-        {
-            var options = CreateSessionOptions();
-            options.AppendExecutionProvider_DML(0);
-            _session = new InferenceSession(modelPath, options);
-            ActiveBackendName = "DirectML (Adapter 0)";
-            return;
-        }
-        catch (Exception dmlEx)
-        {
-            AppLogger.Warn("DirectML NPU başarısız: {0}", dmlEx.Message);
         }
 
         LoadOnCpu(modelPath);
@@ -178,33 +397,127 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
 
     private void LoadOnGpu(DeviceEnumerator.DeviceInfo device, string modelPath)
     {
-        int adapterIndex = Math.Max(0, device.DxgiIndex);
-        AppLogger.Info("GPU model yükleme deneniyor: {0} (DXGI Index: {1})", device.Name, adapterIndex);
+        AppLogger.Info("GPU yerel arka uç seçiliyor: {0} (Vendor: 0x{1:X4})", device.Name, device.VendorId);
 
-        try
+        if (device.VendorId == 0x10DE)
         {
-            var options = CreateSessionOptions();
-            options.AppendExecutionProvider_DML(adapterIndex);
-            _session = new InferenceSession(modelPath, options);
-            ActiveBackendName = $"DirectML (GPU #{adapterIndex})";
+            LoadWithCuda(device, modelPath);
             return;
         }
-        catch (Exception dmlEx)
+        if (device.VendorId == 0x8086)
         {
-            AppLogger.Warn("DirectML GPU başarısız: {0}", dmlEx.Message);
+            LoadWithOpenVino(device, modelPath);
+            return;
+        }
+        if (device.VendorId == 0x1002)
+        {
+            LoadWithRocm(device, modelPath);
+            return;
+        }
+        if (device.VendorId is 0x5143 or 0x4D4F ||
+            device.Name.Contains("Qualcomm", StringComparison.OrdinalIgnoreCase) ||
+            device.Name.Contains("Adreno", StringComparison.OrdinalIgnoreCase))
+        {
+            LoadWithQnn(device, modelPath);
+            return;
         }
 
         LoadOnCpu(modelPath);
     }
 
-    private static SessionOptions CreateSessionOptions()
+    private static SessionOptions CreateSessionOptions(bool forDirectMl = false)
     {
+        // DirectML officially requires EnableMemoryPattern = false and ExecutionMode = ORT_SEQUENTIAL;
+        // enabling memory pattern on DirectML causes internal arena re-planning and GPU stalls.
         return new SessionOptions
         {
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
             ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-            EnableMemoryPattern = false
+            EnableMemoryPattern = !forDirectMl,
+            EnableCpuMemArena = true
         };
+    }
+
+    private bool TryRecoverFromDirectMlFp16Nan()
+    {
+        if (string.IsNullOrEmpty(_loadedModelPath) || ActiveBackendName.Equals("CPU", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        ClearCachedRingSlots();
+        bool isTensorRt = ActiveBackendName.StartsWith("TensorRT", StringComparison.OrdinalIgnoreCase);
+        bool isOpenVino = ActiveBackendName.StartsWith("OpenVINO", StringComparison.OrdinalIgnoreCase);
+        bool isDirectMl = ActiveBackendName.StartsWith("DirectML", StringComparison.OrdinalIgnoreCase);
+
+        // Stage 1 (TensorRT): Silent black/NaN output -> retry immediately on native CUDA (NVIDIA GPU #0)
+        if (isTensorRt && _nanRecoveryStage < 1 && _currentDevice != null)
+        {
+            _nanRecoveryStage = 1;
+            InvalidateTrtCacheForModel(_currentDevice, _loadedModelPath);
+            AppLogger.Warn("Siyah çıktı kurtarma (TensorRT -> CUDA): '{0}' modeli CUDA (NVIDIA GPU #0) üzerinde yeniden deneniyor...", _currentDevice.Name);
+            DisposeSession();
+            LoadWithCuda(_currentDevice, _loadedModelPath);
+            if (_session != null && ActiveBackendName.StartsWith("CUDA", StringComparison.OrdinalIgnoreCase))
+            {
+                _modelSpec = ModelEngine.ResolveSpec(_loadedModelPath, _session);
+                _inputName = _modelSpec.InputName;
+                _outputName = _modelSpec.OutputName;
+                return true;
+            }
+        }
+
+        // Stage 1 (OpenVINO): Retry on the same Intel GPU with explicit FP32 precision
+        if (isOpenVino && _nanRecoveryStage < 1 && _currentDevice != null &&
+            !ActiveBackendName.Contains("FP32", StringComparison.OrdinalIgnoreCase))
+        {
+            _nanRecoveryStage = 1;
+            AppLogger.Warn("FP16 NaN kurtarma (OpenVINO): '{0}' cihazında FP32 hassasiyetiyle yeniden deneniyor...", _currentDevice.Name);
+            DisposeSession();
+            LoadWithOpenVino(_currentDevice, _loadedModelPath, forceFp32: true);
+            if (_session != null && ActiveBackendName.StartsWith("OpenVINO", StringComparison.OrdinalIgnoreCase))
+            {
+                _modelSpec = ModelEngine.ResolveSpec(_loadedModelPath, _session);
+                _inputName = _modelSpec.InputName;
+                _outputName = _modelSpec.OutputName;
+                return true;
+            }
+        }
+
+        // Stage 1 (DirectML only): Try disabling metacommands & basic graph optimization
+        if (isDirectMl && _nanRecoveryStage == 0 && _currentDevice != null)
+        {
+            _nanRecoveryStage = 1;
+            try
+            {
+                int adapterIndex = Math.Max(0, _currentDevice.DxgiIndex);
+                AppLogger.Warn("FP16 NaN kurtarma (Aşama 1): DirectML metacommand'ları kapatılarak GPU'da yeniden deneniyor...");
+                DisposeSession();
+                var opts = CreateSessionOptions(forDirectMl: true);
+                opts.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_BASIC;
+                try { opts.AddSessionConfigEntry("ep.dml.disable_metacommands", "1"); } catch { }
+                opts.AppendExecutionProvider_DML(adapterIndex);
+                _session = new InferenceSession(_loadedModelPath, opts);
+                _modelSpec = ModelEngine.ResolveSpec(_loadedModelPath, _session);
+                ActiveBackendName = $"DirectML Safe-FP16 (GPU #{adapterIndex})";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("DirectML Safe-FP16 yeniden yükleme başarısız: {0}", ex.Message);
+            }
+        }
+
+        // Stage 2: DirectML FP16 mathematically overflows on this model (e.g. 4xNomos8kSCHAT-L FP16) -> fall back to CPU so output is never black
+        if (_nanRecoveryStage <= 1)
+        {
+            _nanRecoveryStage = 2;
+            AppLogger.Warn("FP16 NaN kurtarma (Aşama 2): '{0}' modeli {1} üzerinde FP16 sayısal taşması (>65504 -> NaN) üretti; siyah çıktıyı önlemek için CPU'ya geçiliyor (GPU hızı için bu modelin FP32 .onnx sürümünü kullanın).", _modelSpec.ModelName, ActiveBackendName);
+            DisposeSession();
+            LoadOnCpu(_loadedModelPath);
+            _modelSpec = ModelEngine.ResolveSpec(_loadedModelPath, _session);
+            return true;
+        }
+
+        return false;
     }
 
     public void LoadModel(string modelPath, int gpuDeviceId = 0)
@@ -212,7 +525,63 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
         var devices = DeviceEnumerator.EnumerateDevices();
         var device = devices.FirstOrDefault(d => d.DxgiIndex == gpuDeviceId)
                    ?? DeviceEnumerator.SelectBestDevice(devices)!;
-        LoadModel(device, modelPath, "DirectML");
+        LoadModel(device, modelPath, "TensorRT");
+    }
+
+    private string BuildTileCacheKey(bool isVideo)
+    {
+        string gpuName = (_currentDevice?.Name ?? "UnknownGPU").Trim();
+        long vramGb = Math.Max(0, (_currentDevice?.DedicatedVideoMemoryMb ?? 0) / 1024);
+        string model = _modelSpec.ModelName;
+        string precision = _modelSpec.UseFloat16 ? "FP16" : "FP32";
+        string backend = ActiveBackendName;
+        string mode = isVideo ? "Video" : "Image";
+        return $"{gpuName}|{vramGb}GB|{model}|{precision}|{backend}|{mode}";
+    }
+
+    private void ReloadSessionForVramReset()
+    {
+        if (_currentDevice == null || string.IsNullOrEmpty(_loadedModelPath))
+            return;
+
+        AppLogger.Info("VRAM arena sıfırlaması için ONNX oturumu yeniden açılıyor ({0})...", ActiveBackendName);
+        DisposeSession();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+
+        if (string.Equals(_preferredBackend, "CPU", StringComparison.OrdinalIgnoreCase) ||
+            _currentDevice.DeviceType == DeviceEnumerator.DeviceType.CPU)
+        {
+            LoadOnCpu(_loadedModelPath);
+        }
+        else if (string.Equals(_preferredBackend, "TensorRT", StringComparison.OrdinalIgnoreCase))
+        {
+            LoadWithTensorRt(_currentDevice, _loadedModelPath);
+        }
+        else if (string.Equals(_preferredBackend, "CUDA", StringComparison.OrdinalIgnoreCase))
+        {
+            LoadWithCuda(_currentDevice, _loadedModelPath);
+        }
+        else if (string.Equals(_preferredBackend, "OpenVINO", StringComparison.OrdinalIgnoreCase))
+        {
+            LoadWithOpenVino(_currentDevice, _loadedModelPath);
+        }
+        else if (string.Equals(_preferredBackend, "ROCm", StringComparison.OrdinalIgnoreCase))
+        {
+            LoadWithRocm(_currentDevice, _loadedModelPath);
+        }
+        else if (string.Equals(_preferredBackend, "QNN", StringComparison.OrdinalIgnoreCase))
+        {
+            LoadWithQnn(_currentDevice, _loadedModelPath);
+        }
+        else if (_currentDevice.DeviceType == DeviceEnumerator.DeviceType.NPU)
+        {
+            LoadOnNpu(_currentDevice, _loadedModelPath);
+        }
+        else
+        {
+            LoadOnGpu(_currentDevice, _loadedModelPath);
+        }
     }
 
     public (int TileSize, int TilePad) GetOptimalTileConfig(bool isVideo = false)
@@ -220,6 +589,25 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
         var cached = isVideo ? _lockedVideoTileConfig : _lockedImageTileConfig;
         if (cached.HasValue && !_runtimeMaxTileCap.HasValue)
             return cached.Value;
+
+        if (!cached.HasValue && !_runtimeMaxTileCap.HasValue &&
+            _currentDevice?.DeviceType == DeviceEnumerator.DeviceType.dGPU &&
+            !_modelSpec.FixedWidth.HasValue)
+        {
+            string cacheKey = BuildTileCacheKey(isVideo);
+            if (TileCalibrationCache.TryGet(cacheKey, out var persisted))
+            {
+                int align = Math.Max(1, _modelSpec.TileAlign);
+                int alignedTile = Math.Max(align, (persisted.TileSize / align) * align);
+                int clampedPad = Math.Clamp(persisted.TilePad, 8, Math.Max(8, alignedTile / 4));
+                var restored = (alignedTile, clampedPad);
+                if (isVideo) _lockedVideoTileConfig = restored;
+                else _lockedImageTileConfig = restored;
+                if (!isVideo)
+                    AppLogger.Info("Kalibrasyon Önbelleği: Tile={0}x{0}, Pad={1} ({2})", restored.alignedTile, restored.clampedPad, _currentDevice.Name);
+                return restored;
+            }
+        }
 
         long? availVramMb = null;
         if (!cached.HasValue && _currentDevice?.DeviceType == DeviceEnumerator.DeviceType.dGPU)
@@ -240,12 +628,14 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
             }
         }
 
+        bool isTrt = ActiveBackendName.StartsWith("TensorRT", StringComparison.OrdinalIgnoreCase);
         var cfg = cached ?? ModelEngine.GetOptimalTileConfig(
             _currentDevice,
             _modelSpec,
             isVideo,
             AdvancedOptionsForm.TileProcessing,
-            availVramMb);
+            availVramMb,
+            isTensorRt: isTrt);
 
         if (_runtimeMaxTileCap.HasValue && !_modelSpec.FixedWidth.HasValue && cfg.TileSize > _runtimeMaxTileCap.Value)
         {
@@ -330,10 +720,24 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
         if (!isVideo)
             AppLogger.Info("Oto-Tile Zekası: Tile={0}x{0}, Pad={1} ({2})", tileSize, tilePad, _currentDevice?.Name ?? "GPU");
 
+        if (IsMattingModel)
+        {
+            progress?.Report((0, 1));
+            var (matte, mw, mh) = RunAlphaMattingTensorOnly(source, cancellationToken);
+            Bitmap matted = ModelEngine.ApplyMattingWithForegroundEstimation(source, matte, mw, mh, AdvancedOptionsForm.AlphaCutoutMode, AdvancedOptionsForm.MattingBleedThresholdPercent);
+            progress?.Report((1, 1));
+            return matted;
+        }
+
         if (isVideo)
             return UpscaleRgbTiledCore(source, scaleFactor, tileSize, tilePad, progress, cancellationToken, isVideo: true);
 
-        bool hasAlpha = ModelEngine.TryPrepareAlphaSafe(source, out Bitmap workSource, out Bitmap? alphaMask);
+        bool hasAlpha = ModelEngine.TryPrepareAlphaSafe(
+            source,
+            out Bitmap workSource,
+            out Bitmap? alphaMask,
+            out bool useCutoutBinary,
+            alphaCutoutMode: AdvancedOptionsForm.AlphaCutoutMode);
         try
         {
             if (!hasAlpha || alphaMask == null)
@@ -345,7 +749,13 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
             {
                 // Fast mode: RGB AI + Alpha HighQualityBicubic (edge-padded, zero black halo)
                 using Bitmap upscaledRgbFast = UpscaleRgbTiledCore(workSource, scaleFactor, tileSize, tilePad, progress, cancellationToken);
-                return ModelEngine.ComposeAlphaResult(upscaledRgbFast, alphaMask, upscaledRgbFast.Width, upscaledRgbFast.Height);
+                return ModelEngine.ComposeAlphaResult(
+                    upscaledRgbFast,
+                    alphaMask,
+                    upscaledRgbFast.Width,
+                    upscaledRgbFast.Height,
+                    originalAlphaMask: alphaMask,
+                    cutoutBinary: useCutoutBinary);
             }
 
             // Dual-pass AI Alpha:
@@ -362,7 +772,13 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
             using Bitmap upscaledAlpha = UpscaleRgbTiledCore(alphaMask, scaleFactor, tileSize, tilePad, alphaProgress, cancellationToken);
 
             // 3rd Pass: Merge both AI outputs pixel by pixel into 32-bit RGBA
-            return ModelEngine.ComposeAlphaResult(upscaledRgb, upscaledAlpha, upscaledRgb.Width, upscaledRgb.Height);
+            return ModelEngine.ComposeAlphaResult(
+                upscaledRgb,
+                upscaledAlpha,
+                upscaledRgb.Width,
+                upscaledRgb.Height,
+                originalAlphaMask: alphaMask,
+                cutoutBinary: useCutoutBinary);
         }
         finally
         {
@@ -370,6 +786,334 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
             if (hasAlpha && !ReferenceEquals(workSource, source))
                 workSource.Dispose();
         }
+    }
+
+
+    /// <summary>
+    /// Pre-loaded &amp; Alpha-Safe prepared image created on a CPU prefetch thread while GPU is busy on the previous image.
+    /// </summary>
+    public sealed class PreparedBatchImage : IDisposable
+    {
+        public Bitmap Source { get; }
+        public Bitmap WorkRgb { get; }
+        public Bitmap? AlphaMask { get; }
+        public bool HasAlpha { get; }
+        public bool SourceHasAlphaFormat { get; }
+        public bool UseCutoutBinary { get; }
+        private bool _disposed;
+
+        public PreparedBatchImage(Bitmap source, Bitmap workRgb, Bitmap? alphaMask, bool hasAlpha, bool sourceHasAlphaFormat, bool useCutoutBinary)
+        {
+            Source = source;
+            WorkRgb = workRgb;
+            AlphaMask = alphaMask;
+            HasAlpha = hasAlpha;
+            SourceHasAlphaFormat = sourceHasAlphaFormat;
+            UseCutoutBinary = useCutoutBinary;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            AlphaMask?.Dispose();
+            if (!ReferenceEquals(WorkRgb, Source))
+                WorkRgb.Dispose();
+            Source.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Raw GPU upscale output whose final Alpha composition is deferred to the background CPU save thread
+    /// so the GPU immediately starts the next image with zero inter-file gap.
+    /// </summary>
+    public sealed class RawUpscaledImage : IDisposable
+    {
+        private PreparedBatchImage? _ownedPrepared;
+        private Bitmap? _upscaledRgb;
+        private Bitmap? _upscaledAlpha;
+        private float[]? _matte01;
+        private int _matteW;
+        private int _matteH;
+        private bool _disposed;
+
+        public RawUpscaledImage(PreparedBatchImage ownedPrepared, Bitmap upscaledRgb, Bitmap? upscaledAlpha)
+        {
+            _ownedPrepared = ownedPrepared;
+            _upscaledRgb = upscaledRgb;
+            _upscaledAlpha = upscaledAlpha;
+        }
+
+        public RawUpscaledImage(PreparedBatchImage ownedPrepared, float[] matte01, int matteW, int matteH)
+        {
+            _ownedPrepared = ownedPrepared;
+            _matte01 = matte01;
+            _matteW = matteW;
+            _matteH = matteH;
+        }
+
+        public Bitmap ComposeFinalBitmap()
+        {
+            if (_ownedPrepared == null)
+                throw new ObjectDisposedException(nameof(RawUpscaledImage));
+
+            if (_matte01 != null)
+            {
+                return ModelEngine.ApplyMattingWithForegroundEstimation(
+                    _ownedPrepared.Source,
+                    _matte01,
+                    _matteW,
+                    _matteH,
+                    AdvancedOptionsForm.AlphaCutoutMode,
+                    AdvancedOptionsForm.MattingBleedThresholdPercent);
+            }
+
+            if (_upscaledRgb == null)
+                throw new ObjectDisposedException(nameof(RawUpscaledImage));
+
+            if (!_ownedPrepared.HasAlpha || _ownedPrepared.AlphaMask == null)
+            {
+                var result = _upscaledRgb;
+                _upscaledRgb = null;
+                return result;
+            }
+
+            Bitmap alphaSrc = _upscaledAlpha ?? _ownedPrepared.AlphaMask;
+            return ModelEngine.ComposeAlphaResult(
+                _upscaledRgb,
+                alphaSrc,
+                _upscaledRgb.Width,
+                _upscaledRgb.Height,
+                originalAlphaMask: _ownedPrepared.AlphaMask,
+                cutoutBinary: _ownedPrepared.UseCutoutBinary);
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _upscaledAlpha?.Dispose();
+            _upscaledRgb?.Dispose();
+            _ownedPrepared?.Dispose();
+            _upscaledAlpha = null;
+            _upscaledRgb = null;
+            _ownedPrepared = null;
+        }
+    }
+
+    /// <summary>
+    /// Runs disk load + TryPrepareAlphaSafe color-bleeding entirely on the CPU prefetch thread.
+    /// </summary>
+    public static PreparedBatchImage PrepareImageForBatch(string filePath, bool skipAlphaSafe = false)
+    {
+        Bitmap src = ImageProcessor.LoadToBitmap(filePath);
+        try
+        {
+            bool srcAlphaFmt = Image.IsAlphaPixelFormat(src.PixelFormat);
+            if (skipAlphaSafe)
+                return new PreparedBatchImage(src, src, null, false, srcAlphaFmt, false);
+
+            bool hasAlpha = ModelEngine.TryPrepareAlphaSafe(
+                src,
+                out Bitmap workRgb,
+                out Bitmap? alphaMask,
+                out bool useCutoutBinary,
+                alphaCutoutMode: AdvancedOptionsForm.AlphaCutoutMode);
+            return new PreparedBatchImage(src, workRgb, alphaMask, hasAlpha, srcAlphaFmt, useCutoutBinary);
+        }
+        catch
+        {
+            src.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Executes ONLY the GPU upscale passes on an already-prepared batch image and defers final Alpha composition
+    /// to the background save thread so the GPU never waits for CPU pre/post processing between files.
+    /// </summary>
+    public RawUpscaledImage UpscalePreparedImageDeferred(
+        PreparedBatchImage prepared,
+        int scaleFactor = 4,
+        CancellationToken cancellationToken = default)
+    {
+        if (_session == null)
+            throw new InvalidOperationException("ONNX modeli henüz yüklenmedi.");
+
+        if (IsMattingModel)
+        {
+            var (matte, mw, mh) = RunAlphaMattingTensorOnly(prepared.Source, cancellationToken);
+            return new RawUpscaledImage(prepared, matte, mw, mh);
+        }
+
+        var (tileSize, tilePad) = ResolveEffectiveTileConfig(0, 0, isVideo: false);
+        AppLogger.Info("Oto-Tile Zekası: Tile={0}x{0}, Pad={1} ({2})", tileSize, tilePad, _currentDevice?.Name ?? "GPU");
+
+        Bitmap? upscaledRgb = null;
+        Bitmap? upscaledAlpha = null;
+        try
+        {
+            upscaledRgb = UpscaleRgbTiledCore(prepared.WorkRgb, scaleFactor, tileSize, tilePad, null, cancellationToken);
+            if (prepared.HasAlpha && prepared.AlphaMask != null && AdvancedOptionsForm.AiAlphaUpscale)
+            {
+                upscaledAlpha = UpscaleRgbTiledCore(prepared.AlphaMask, scaleFactor, tileSize, tilePad, null, cancellationToken);
+            }
+            return new RawUpscaledImage(prepared, upscaledRgb, upscaledAlpha);
+        }
+        catch
+        {
+            upscaledAlpha?.Dispose();
+            upscaledRgb?.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Runs fixed-resolution Alpha Matting inference (e.g. BiRefNet-Matting [1,3,1024,1024] -> [1,1,1024,1024] logits)
+    /// with neutral-gray alpha pre-compositing and ImageNet mean/std normalization, returning the [0..1] sigmoid matte.
+    /// </summary>
+    private (float[] Matte01, int MatteWidth, int MatteHeight) RunAlphaMattingTensorOnly(
+        Bitmap source,
+        CancellationToken cancellationToken)
+    {
+        if (_session == null)
+            throw new InvalidOperationException("ONNX modeli henüz yüklenmedi.");
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        int modelW = _modelSpec.FixedWidth ?? 1024;
+        int modelH = _modelSpec.FixedHeight ?? 1024;
+
+        // Resize source to model input size and composite transparent regions onto neutral gray (128,128,128)
+        using var resized = new Bitmap(modelW, modelH, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(resized))
+        {
+            g.Clear(Color.FromArgb(255, 128, 128, 128));
+            HalloweenTheme.ConfigureHighQualityGraphics(g, highQualitySampling: true);
+            using var wrapAttr = new ImageAttributes();
+            wrapAttr.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
+            g.DrawImage(
+                source,
+                new Rectangle(0, 0, modelW, modelH),
+                0, 0, source.Width, source.Height,
+                GraphicsUnit.Pixel,
+                wrapAttr);
+        }
+
+        const float meanR = 0.485f, meanG = 0.456f, meanB = 0.406f;
+        const float stdR = 0.229f, stdG = 0.224f, stdB = 0.225f;
+        int hw = modelW * modelH;
+
+        NamedOnnxValue inputVal;
+        if (_modelSpec.UseFloat16)
+        {
+            var tensor16 = new DenseTensor<Float16>(new[] { 1, 3, modelH, modelW });
+            var buf = tensor16.Buffer.Span;
+            BitmapData data = resized.LockBits(new Rectangle(0, 0, modelW, modelH), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                unsafe
+                {
+                    byte* ptr = (byte*)data.Scan0;
+                    for (int y = 0; y < modelH; y++)
+                    {
+                        byte* row = ptr + y * data.Stride;
+                        int yOff = y * modelW;
+                        for (int x = 0; x < modelW; x++)
+                        {
+                            int idx = yOff + x;
+                            float b = row[x * 4] / 255f;
+                            float g = row[x * 4 + 1] / 255f;
+                            float r = row[x * 4 + 2] / 255f;
+                            buf[idx] = (Float16)((r - meanR) / stdR);
+                            buf[hw + idx] = (Float16)((g - meanG) / stdG);
+                            buf[2 * hw + idx] = (Float16)((b - meanB) / stdB);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                resized.UnlockBits(data);
+            }
+            inputVal = NamedOnnxValue.CreateFromTensor(_modelSpec.InputName, tensor16);
+        }
+        else
+        {
+            var tensor32 = new DenseTensor<float>(new[] { 1, 3, modelH, modelW });
+            var buf = tensor32.Buffer.Span;
+            BitmapData data = resized.LockBits(new Rectangle(0, 0, modelW, modelH), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                unsafe
+                {
+                    byte* ptr = (byte*)data.Scan0;
+                    for (int y = 0; y < modelH; y++)
+                    {
+                        byte* row = ptr + y * data.Stride;
+                        int yOff = y * modelW;
+                        for (int x = 0; x < modelW; x++)
+                        {
+                            int idx = yOff + x;
+                            float b = row[x * 4] / 255f;
+                            float g = row[x * 4 + 1] / 255f;
+                            float r = row[x * 4 + 2] / 255f;
+                            buf[idx] = (r - meanR) / stdR;
+                            buf[hw + idx] = (g - meanG) / stdG;
+                            buf[2 * hw + idx] = (b - meanB) / stdB;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                resized.UnlockBits(data);
+            }
+            inputVal = NamedOnnxValue.CreateFromTensor(_modelSpec.InputName, tensor32);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        using var results = _session.Run(new[] { inputVal }, new[] { _modelSpec.OutputName });
+        var outItem = results.First();
+        float[] matte = new float[hw];
+
+        if (outItem.Value is Tensor<Float16> out16)
+        {
+            int i = 0;
+            foreach (var v in out16)
+            {
+                if (i >= hw) break;
+                float logit = Math.Clamp((float)v, -30f, 30f);
+                matte[i++] = 1f / (1f + MathF.Exp(-logit));
+            }
+        }
+        else
+        {
+            var out32 = outItem.AsTensor<float>();
+            if (out32 is DenseTensor<float> dense)
+            {
+                var span = dense.Buffer.Span;
+                int len = Math.Min(hw, span.Length);
+                for (int i = 0; i < len; i++)
+                {
+                    float logit = Math.Clamp(span[i], -30f, 30f);
+                    matte[i] = 1f / (1f + MathF.Exp(-logit));
+                }
+            }
+            else
+            {
+                int i = 0;
+                foreach (var v in out32)
+                {
+                    if (i >= hw) break;
+                    float logit = Math.Clamp(v, -30f, 30f);
+                    matte[i++] = 1f / (1f + MathF.Exp(-logit));
+                }
+            }
+        }
+
+        return (matte, modelW, modelH);
     }
 
     /// <summary>
@@ -402,20 +1146,43 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
 
         try
         {
-            UpscaleRawTiledCore(
-                rgba32In, width, height, tileSize, tilePad, cancellationToken,
-                commitTile: (job, results) =>
+            bool ringOk64 = TryRunPinnedRingPipeline(
+                rgba32In, width, height, tileSize, tilePad, modelScale, cancellationToken,
+                commitPinnedTile: (job, slot, batchIndex) =>
                 {
-                    var outputValue = results.First(r => r.Name == _modelSpec.OutputName);
-                    ModelEngine.WriteTensorToRgba64(
-                        outputValue, _modelSpec, workBuf, rawW, rawH,
+                    ModelEngine.WriteRawBufferToRgba64(
+                        slot.OutputFp32, slot.OutputFp16, slot.OutW, slot.OutH, slot.OutC,
+                        _modelSpec, workBuf, rawW, rawH,
                         (job.InputStartX - job.PadStartX) * modelScale,
                         (job.InputStartY - job.PadStartY) * modelScale,
                         job.InputStartX * modelScale,
                         job.InputStartY * modelScale,
                         (job.InputEndX - job.InputStartX) * modelScale,
-                        (job.InputEndY - job.InputStartY) * modelScale);
-                });
+                        (job.InputEndY - job.InputStartY) * modelScale,
+                        batchIndex);
+                },
+                progress: null,
+                isVideo: true,
+                out _);
+
+            if (!ringOk64)
+            {
+                UpscaleRawTiledCore(
+                    rgba32In, width, height, tileSize, tilePad, cancellationToken,
+                    commitTile: (job, results, batchIndex) =>
+                    {
+                        var outputValue = results.First(r => r.Name == _modelSpec.OutputName);
+                        ModelEngine.WriteTensorToRgba64(
+                            outputValue, _modelSpec, workBuf, rawW, rawH,
+                            (job.InputStartX - job.PadStartX) * modelScale,
+                            (job.InputStartY - job.PadStartY) * modelScale,
+                            job.InputStartX * modelScale,
+                            job.InputStartY * modelScale,
+                            (job.InputEndX - job.InputStartX) * modelScale,
+                            (job.InputEndY - job.InputStartY) * modelScale,
+                            batchIndex);
+                    });
+            }
 
             if (needResize)
                 ModelEngine.ResizeRgba64Bilinear(workBuf, rawW, rawH, rgba64Out, targetW, targetH);
@@ -457,20 +1224,43 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
 
         try
         {
-            UpscaleRawTiledCore(
-                rgba32In, width, height, tileSize, tilePad, cancellationToken,
-                commitTile: (job, results) =>
+            bool ringOk32 = TryRunPinnedRingPipeline(
+                rgba32In, width, height, tileSize, tilePad, modelScale, cancellationToken,
+                commitPinnedTile: (job, slot, batchIndex) =>
                 {
-                    var outputValue = results.First(r => r.Name == _modelSpec.OutputName);
-                    ModelEngine.WriteTensorToRgba32(
-                        outputValue, _modelSpec, workBuf, rawW, rawH,
+                    ModelEngine.WriteRawBufferToRgba32(
+                        slot.OutputFp32, slot.OutputFp16, slot.OutW, slot.OutH, slot.OutC,
+                        _modelSpec, workBuf, rawW, rawH,
                         (job.InputStartX - job.PadStartX) * modelScale,
                         (job.InputStartY - job.PadStartY) * modelScale,
                         job.InputStartX * modelScale,
                         job.InputStartY * modelScale,
                         (job.InputEndX - job.InputStartX) * modelScale,
-                        (job.InputEndY - job.InputStartY) * modelScale);
-                });
+                        (job.InputEndY - job.InputStartY) * modelScale,
+                        batchIndex);
+                },
+                progress: null,
+                isVideo: true,
+                out _);
+
+            if (!ringOk32)
+            {
+                UpscaleRawTiledCore(
+                    rgba32In, width, height, tileSize, tilePad, cancellationToken,
+                    commitTile: (job, results, batchIndex) =>
+                    {
+                        var outputValue = results.First(r => r.Name == _modelSpec.OutputName);
+                        ModelEngine.WriteTensorToRgba32(
+                            outputValue, _modelSpec, workBuf, rawW, rawH,
+                            (job.InputStartX - job.PadStartX) * modelScale,
+                            (job.InputStartY - job.PadStartY) * modelScale,
+                            job.InputStartX * modelScale,
+                            job.InputStartY * modelScale,
+                            (job.InputEndX - job.InputStartX) * modelScale,
+                            (job.InputEndY - job.InputStartY) * modelScale,
+                            batchIndex);
+                    });
+            }
 
             if (needResize)
                 ModelEngine.ResizeRgba32Bilinear(workBuf, rawW, rawH, rgba32Out, targetW, targetH);
@@ -482,6 +1272,449 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
         }
     }
 
+    private sealed class BatchTileJob
+    {
+        public TileJob[] Tiles { get; }
+        public int ValidCount { get; }
+        public List<NamedOnnxValue> Inputs { get; }
+        private float[]? _rentedFp32;
+        private Float16[]? _rentedFp16;
+
+        public BatchTileJob(TileJob[] tiles, int validCount, List<NamedOnnxValue> inputs, float[]? rentedFp32, Float16[]? rentedFp16)
+        {
+            Tiles = tiles;
+            ValidCount = validCount;
+            Inputs = inputs;
+            _rentedFp32 = rentedFp32;
+            _rentedFp16 = rentedFp16;
+        }
+
+        public void ReturnPooledInputs()
+        {
+            var f32 = Interlocked.Exchange(ref _rentedFp32, null);
+            if (f32 != null) System.Buffers.ArrayPool<float>.Shared.Return(f32);
+
+            var f16 = Interlocked.Exchange(ref _rentedFp16, null);
+            if (f16 != null) System.Buffers.ArrayPool<Float16>.Shared.Return(f16);
+        }
+    }
+
+
+    /// <summary>
+    /// Pre-allocated OS-pinned ring-buffer slot bound directly to an OrtIoBinding.
+    /// Eliminates per-tile ArrayPool/DenseTensor/OrtValue allocations and staging copies
+    /// so CPU producer, GPU runner, and CPU stitcher operate completely decoupled.
+    /// </summary>
+    private sealed class PinnedRingSlot : IDisposable
+    {
+        public float[]? InputFp32 { get; }
+        public Float16[]? InputFp16 { get; }
+        public float[]? OutputFp32 { get; }
+        public Float16[]? OutputFp16 { get; }
+        public OrtValue InputOrtValue { get; }
+        public OrtValue OutputOrtValue { get; }
+        public OrtIoBinding IoBinding { get; }
+        public TileJob[] Tiles { get; }
+        public int ValidCount { get; set; }
+        public int BatchIndex { get; set; }
+        public int OutW { get; }
+        public int OutH { get; }
+        public int OutC { get; }
+        public int OutputElems { get; }
+
+        public PinnedRingSlot(
+            InferenceSession session,
+            ModelTensorSpec spec,
+            int batchSize,
+            int alignedW,
+            int alignedH,
+            int modelScale)
+        {
+            int inC = Math.Max(1, spec.InputChannels);
+            OutC = Math.Max(1, spec.OutputChannels);
+            OutW = alignedW * modelScale;
+            OutH = alignedH * modelScale;
+
+            long[] inShape = spec.ChannelLast
+                ? new long[] { batchSize, alignedH, alignedW, inC }
+                : new long[] { batchSize, inC, alignedH, alignedW };
+            long[] outShape = spec.ChannelLast
+                ? new long[] { batchSize, OutH, OutW, OutC }
+                : new long[] { batchSize, OutC, OutH, OutW };
+
+            int inElems = batchSize * inC * alignedW * alignedH;
+            OutputElems = batchSize * OutC * OutW * OutH;
+            Tiles = new TileJob[batchSize];
+
+            if (spec.UseFloat16)
+            {
+                InputFp16 = GC.AllocateArray<Float16>(inElems, pinned: true);
+                OutputFp16 = GC.AllocateArray<Float16>(OutputElems, pinned: true);
+                InputOrtValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, InputFp16.AsMemory(0, inElems), inShape);
+                OutputOrtValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, OutputFp16.AsMemory(0, OutputElems), outShape);
+            }
+            else
+            {
+                InputFp32 = GC.AllocateArray<float>(inElems, pinned: true);
+                OutputFp32 = GC.AllocateArray<float>(OutputElems, pinned: true);
+                InputOrtValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, InputFp32.AsMemory(0, inElems), inShape);
+                OutputOrtValue = OrtValue.CreateTensorValueFromMemory(OrtMemoryInfo.DefaultInstance, OutputFp32.AsMemory(0, OutputElems), outShape);
+            }
+
+            IoBinding = session.CreateIoBinding();
+            IoBinding.BindInput(spec.InputName, InputOrtValue);
+            IoBinding.BindOutput(spec.OutputName, OutputOrtValue);
+        }
+
+        public void Dispose()
+        {
+            IoBinding.Dispose();
+            InputOrtValue.Dispose();
+            OutputOrtValue.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Decoupled 3-stage Triple-Buffered Ring Pipeline (CPU Producer -> GPU OrtIoBinding Runner -> CPU DMA Consumer).
+    /// Returns true if completed cleanly; returns false if the model's output shape doesn't match the static binding
+    /// (caller transparently falls back to dynamic UpscaleRawTiledCore).
+    /// </summary>
+    private bool TryRunPinnedRingPipeline(
+        byte[] rgba32In,
+        int width,
+        int height,
+        int tileSize,
+        int tilePad,
+        int modelScale,
+        CancellationToken cancellationToken,
+        Action<TileJob, PinnedRingSlot, int> commitPinnedTile,
+        IProgress<(int currentTile, int totalTiles)>? progress,
+        bool isVideo,
+        out bool detectedNan,
+        int retryDepth = 0)
+    {
+        detectedNan = false;
+        CpuTopologyScheduler.AllowAllCoresForCurrentThread();
+        bool isDgpu = _currentDevice?.DeviceType == DeviceEnumerator.DeviceType.dGPU;
+        int dxgiIndex = _currentDevice?.DxgiIndex ?? -1;
+        int align = Math.Max(1, _modelSpec.TileAlign);
+        int minSafeTile = Math.Max(align, 64);
+
+        if (retryDepth == 0 && isDgpu && !_modelSpec.FixedWidth.HasValue)
+        {
+            var locked = isVideo ? _lockedVideoTileConfig : _lockedImageTileConfig;
+            if (locked.HasValue)
+                (tileSize, tilePad) = locked.Value;
+        }
+
+        if (_modelSpec.FixedWidth.HasValue && tileSize + 2 * tilePad > _modelSpec.FixedWidth.Value)
+        {
+            tilePad = Math.Min(tilePad, Math.Max(0, (_modelSpec.FixedWidth.Value - 16) / 4));
+            tileSize = Math.Max(16, _modelSpec.FixedWidth.Value - 2 * tilePad);
+        }
+
+        int tilesX = (int)Math.Ceiling((double)width / tileSize);
+        int tilesY = (int)Math.Ceiling((double)height / tileSize);
+        int totalTiles = tilesX * tilesY;
+        if (totalTiles <= 0)
+            return true;
+
+        int uniformSpanX = Math.Min(width, tileSize + 2 * tilePad);
+        int uniformSpanY = Math.Min(height, tileSize + 2 * tilePad);
+        int uniformAlignedW = _modelSpec.FixedWidth ?? (((uniformSpanX + align - 1) / align) * align);
+        int uniformAlignedH = _modelSpec.FixedHeight ?? (((uniformSpanY + align - 1) / align) * align);
+
+        string mLower = _modelSpec.ModelName.ToLowerInvariant();
+        bool isUltraHeavy = mLower.Contains("schat") || mLower.Contains("hat") || mLower.Contains("swinir-l");
+        bool isHeavy = !isUltraHeavy && (mLower.Contains("dat") || mLower.Contains("swinir") || mLower.Contains("scunet") || mLower.Contains("classicalsr"));
+        if (!_modelSpec.FixedWidth.HasValue && (tilesX > 1 || tilesY > 1) &&
+            (isUltraHeavy || mLower.Contains("dat") || mLower.Contains("swinir")))
+        {
+            int sq = Math.Max(uniformAlignedW, uniformAlignedH);
+            uniformAlignedW = sq;
+            uniformAlignedH = sq;
+        }
+
+        using var vramSampler = isDgpu ? new DeviceEnumerator.DxgiVramSampler(dxgiIndex) : null;
+        DeviceEnumerator.DedicatedVramStatus? baselineVram = vramSampler?.Sample();
+
+        int batchSize = 1;
+        if (isDgpu && _modelSpec.SupportsDynamicBatch && !_runtimeDisableBatching && totalTiles >= 2)
+        {
+            long availMb = baselineVram?.AvailableMb ?? (_currentDevice?.DedicatedVideoMemoryMb ?? 0);
+            if (isUltraHeavy) batchSize = 1;
+            else if (isHeavy) batchSize = (uniformAlignedW <= 384 && availMb >= 5000) ? 2 : 1;
+            else batchSize = availMb >= 7000 ? 4 : (availMb >= 3500 ? 2 : 1);
+            batchSize = Math.Clamp(batchSize, 1, totalTiles);
+        }
+
+        int totalBatches = Math.Max(1, (totalTiles + batchSize - 1) / batchSize);
+        int ringDepth = Math.Min(3, totalBatches);
+
+        TileJob BuildMeta(int index)
+        {
+            int ty = index / tilesX;
+            int tx = index % tilesX;
+            int inputStartX = tx * tileSize;
+            int inputStartY = ty * tileSize;
+            int inputEndX = Math.Min(inputStartX + tileSize, width);
+            int inputEndY = Math.Min(inputStartY + tileSize, height);
+            int padStartX = Math.Max(inputStartX - tilePad, 0);
+            int padStartY = Math.Max(inputStartY - tilePad, 0);
+            int padEndX = Math.Min(inputEndX + tilePad, width);
+            int padEndY = Math.Min(inputEndY + tilePad, height);
+            int cropW = padEndX - padStartX;
+            int cropH = padEndY - padStartY;
+            return new TileJob(
+                inputStartX, inputStartY, inputEndX, inputEndY,
+                padStartX, padStartY, cropW, cropH, uniformAlignedW, uniformAlignedH,
+                inputs: null!);
+        }
+
+        var ringKey = (batchSize, uniformAlignedW, uniformAlignedH, modelScale, ringDepth, _modelSpec.UseFloat16, _modelSpec.ModelName);
+        List<PinnedRingSlot> slots;
+        if (_cachedRingSlots != null && _cachedRingKey == ringKey)
+        {
+            slots = _cachedRingSlots;
+        }
+        else
+        {
+            ClearCachedRingSlots();
+            slots = new List<PinnedRingSlot>(ringDepth);
+            try
+            {
+                for (int s = 0; s < ringDepth; s++)
+                    slots.Add(new PinnedRingSlot(_session!, _modelSpec, batchSize, uniformAlignedW, uniformAlignedH, modelScale));
+                _cachedRingSlots = slots;
+                _cachedRingKey = ringKey;
+            }
+            catch (Exception ex)
+            {
+                foreach (var s in slots) s.Dispose();
+                AppLogger.Debug("Pinned OrtIoBinding başlatılamadı, standart boru hattına geçiliyor: {0}", ex.Message);
+                return false;
+            }
+        }
+
+        var freeSlots = Channel.CreateBounded<PinnedRingSlot>(ringDepth);
+        var readyForGpu = Channel.CreateBounded<PinnedRingSlot>(ringDepth);
+        var readyForCommit = Channel.CreateBounded<PinnedRingSlot>(ringDepth);
+        foreach (var s in slots)
+            freeSlots.Writer.TryWrite(s);
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var pipeCt = linkedCts.Token;
+
+        bool vramPressure = false;
+        bool batchUnsupported = false;
+        bool bindingIncompatible = false;
+        bool nanFlag = false;
+        int completedTiles = 0;
+
+        // Stage 1: Decoupled CPU Producer (fills pinned DMA input slots ahead of GPU)
+        Task producerTask = Task.Run(async () =>
+        {
+            var crops = new (int PadStartX, int PadStartY, int CropW, int CropH)[batchSize];
+            try
+            {
+                for (int bi = 0; bi < totalBatches; bi++)
+                {
+                    var slot = await freeSlots.Reader.ReadAsync(pipeCt).ConfigureAwait(false);
+                    int startTile = bi * batchSize;
+                    int validCount = Math.Min(batchSize, totalTiles - startTile);
+                    slot.ValidCount = validCount;
+                    slot.BatchIndex = bi;
+                    for (int b = 0; b < batchSize; b++)
+                    {
+                        int tIdx = startTile + Math.Min(b, validCount - 1);
+                        var m = BuildMeta(tIdx);
+                        slot.Tiles[b] = m;
+                        crops[b] = (m.PadStartX, m.PadStartY, m.CropW, m.CropH);
+                    }
+
+                    ModelEngine.FillBatchedInputBufferFromRgba32(
+                        rgba32In, width, height, crops, uniformAlignedW, uniformAlignedH,
+                        _modelSpec, slot.InputFp32, slot.InputFp16);
+
+                    await readyForGpu.Writer.WriteAsync(slot, pipeCt).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                readyForGpu.Writer.TryComplete();
+            }
+        });
+
+        // Stage 3: Decoupled CPU Consumer (reads pinned DMA outputs & stitches asynchronously while GPU runs next tile)
+        Task consumerTask = Task.Run(async () =>
+        {
+            bool nanChecked = false;
+            try
+            {
+                await foreach (var slot in readyForCommit.Reader.ReadAllAsync(pipeCt).ConfigureAwait(false))
+                {
+                    if (!nanChecked)
+                    {
+                        nanChecked = true;
+                        bool isBad = ModelEngine.CheckRawBufferNan(
+                            slot.OutputFp32, slot.OutputFp16, slot.OutputElems,
+                            out float oMin, out float oMax, out int oNan, out int oBlack);
+                        AppLogger.Info("İlk tile tanılama [{0}]: min={1:F4}, max={2:F4}, nan={3}, siyah={4}",
+                            ActiveBackendName, oMin, oMax, oNan, oBlack);
+                        if (isBad)
+                        {
+                            if (oNan == 0 && MathF.Abs(oMin) < 1e-7f && MathF.Abs(oMax) < 1e-7f)
+                            {
+                                // Untouched all-zero pinned CPU output buffer: likely OrtIoBinding CPU copy incompatibility -> fall back to standard _session.Run
+                                bindingIncompatible = true;
+                                AppLogger.Warn("UYARI: OrtIoBinding sabit tamponu sıfır döndü ({0}); standart _session.Run boru hattına geçiliyor...", ActiveBackendName);
+                                linkedCts.Cancel();
+                                return;
+                            }
+                            nanFlag = true;
+                            AppLogger.Warn("UYARI: '{0}' modeli {1} üzerinde NaN veya siyah çıktı üretti (min={2:F4}, max={3:F4}, nan={4}). İşlem anında durdurulup otomatik kurtarma başlatılıyor...",
+                                _modelSpec.ModelName, ActiveBackendName, oMin, oMax, oNan);
+                            linkedCts.Cancel();
+                            return;
+                        }
+                    }
+
+                    for (int b = 0; b < slot.ValidCount; b++)
+                        commitPinnedTile(slot.Tiles[b], slot, b);
+
+                    int done = Interlocked.Add(ref completedTiles, slot.ValidCount);
+                    progress?.Report((Math.Min(done, totalTiles), totalTiles));
+
+                    // Return slot immediately to producer so GPU never starves
+                    await freeSlots.Writer.WriteAsync(slot, pipeCt).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) { }
+        });
+
+        // Stage 2: Dedicated GPU Runner (fires bound OrtIoBinding back-to-back with zero per-tile allocation)
+        try
+        {
+            using var runOptions = new RunOptions();
+            while (readyForGpu.Reader.WaitToReadAsync(pipeCt).AsTask().GetAwaiter().GetResult())
+            {
+                while (readyForGpu.Reader.TryRead(out var slot))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        // CRITICAL: BindInput queues the H2D copy for CPU-backed OrtValue.
+                        // Without re-binding after FillBatchedInputBufferFromRgba32, CUDA/TensorRT
+                        // keeps running on the stale initial all-zero device copy!
+                        slot.IoBinding.BindInput(_modelSpec.InputName, slot.InputOrtValue);
+                        slot.IoBinding.SynchronizeBoundInputs();
+                        _session!.RunWithBinding(runOptions, slot.IoBinding);
+                        slot.IoBinding.SynchronizeBoundOutputs();
+                    }
+                    catch (Exception ex) when (isDgpu && (batchSize > 1 || IsGpuMemoryException(ex)))
+                    {
+                        if (batchSize > 1)
+                        {
+                            batchUnsupported = true;
+                            AppLogger.Warn("Toplu karo (Batch={0}) desteklenmedi, Batch=1 ile devam ediliyor: {1}", batchSize, ex.Message);
+                        }
+                        else
+                        {
+                            vramPressure = true;
+                            AppLogger.Warn("GPU bellek/parametre sınırı yakalandı (Tile={0}x{0}): {1}", tileSize, ex.Message);
+                        }
+                        linkedCts.Cancel();
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLogger.Debug("OrtIoBinding uyumsuzluğu (özel çıktı şekli), standart boru hattına geçiliyor: {0}", ex.Message);
+                        bindingIncompatible = true;
+                        linkedCts.Cancel();
+                        break;
+                    }
+
+                    // Live WDDM spill detection on first 3 batches and every 16th batch
+                    if (vramSampler != null && (slot.BatchIndex <= 2 || (slot.BatchIndex & 15) == 15))
+                    {
+                        var vramAfter = vramSampler.Sample();
+                        if (vramAfter.HasValue && baselineVram.HasValue)
+                        {
+                            long nonLocalDeltaMb = vramAfter.Value.NonLocalUsageMb - baselineVram.Value.NonLocalUsageMb;
+                            bool dedicatedFull = vramAfter.Value.AvailableMb <= 128 || vramAfter.Value.CurrentUsageMb >= vramAfter.Value.BudgetMb;
+                            bool spilledToRam = nonLocalDeltaMb > 384 || (dedicatedFull && nonLocalDeltaMb > 128);
+                            if (spilledToRam)
+                            {
+                                if (batchSize > 1) batchUnsupported = true;
+                                else if (tileSize > minSafeTile) vramPressure = true;
+                                if (batchUnsupported || vramPressure)
+                                {
+                                    linkedCts.Cancel();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    readyForCommit.Writer.WriteAsync(slot, pipeCt).AsTask().GetAwaiter().GetResult();
+                }
+
+                if (batchUnsupported || vramPressure || bindingIncompatible)
+                    break;
+            }
+        }
+        catch (OperationCanceledException) when (batchUnsupported || vramPressure || bindingIncompatible || nanFlag) { }
+        finally
+        {
+            readyForCommit.Writer.TryComplete();
+            freeSlots.Writer.TryComplete();
+            try { Task.WhenAll(producerTask, consumerTask).GetAwaiter().GetResult(); } catch { }
+            if (bindingIncompatible || vramPressure || batchUnsupported || nanFlag)
+                ClearCachedRingSlots();
+        }
+
+        detectedNan = nanFlag;
+
+        if (bindingIncompatible)
+            return false;
+
+        if (batchUnsupported && retryDepth < 6)
+        {
+            _runtimeDisableBatching = true;
+            return TryRunPinnedRingPipeline(rgba32In, width, height, tileSize, tilePad, modelScale, cancellationToken, commitPinnedTile, progress, isVideo, out detectedNan, retryDepth + 1);
+        }
+
+        if (vramPressure)
+        {
+            if (!_modelSpec.FixedWidth.HasValue && tileSize > minSafeTile && retryDepth < 6)
+            {
+                int step = Math.Max(align, ((int)(tileSize * 0.12) / align) * align);
+                int shrunk = Math.Max(minSafeTile, ((tileSize - step) / align) * align);
+                if (shrunk >= tileSize) shrunk = Math.Max(minSafeTile, tileSize - align);
+                int shrunkPad = Math.Min(tilePad, Math.Max(8, shrunk / 8));
+                _runtimeMaxTileCap = shrunk;
+                if (isVideo) _lockedVideoTileConfig = (shrunk, shrunkPad);
+                else _lockedImageTileConfig = (shrunk, shrunkPad);
+                TileCalibrationCache.Save(BuildTileCacheKey(isVideo), shrunk, shrunkPad);
+                AppLogger.Warn("VRAM taşma koruması (Ring): Karo {0}x{0} -> {1}x{1} küçültülüp önbelleğe kaydedildi; oturum yenileniyor...", tileSize, shrunk);
+                ReloadSessionForVramReset();
+                return TryRunPinnedRingPipeline(rgba32In, width, height, shrunk, shrunkPad, modelScale, cancellationToken, commitPinnedTile, progress, isVideo, out detectedNan, retryDepth + 1);
+            }
+
+            throw new OutOfMemoryException("GPU belleği minimum karo boyutunda da yetersiz kaldı.");
+        }
+
+        if (isDgpu && !_modelSpec.FixedWidth.HasValue && totalTiles > 0)
+        {
+            string cacheKey = BuildTileCacheKey(isVideo);
+            if (retryDepth > 0 || !TileCalibrationCache.TryGet(cacheKey, out _))
+                TileCalibrationCache.Save(cacheKey, tileSize, tilePad);
+        }
+
+        return true;
+    }
+
     private void UpscaleRawTiledCore(
         byte[] rgba32In,
         int width,
@@ -489,7 +1722,7 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
         int tileSize,
         int tilePad,
         CancellationToken cancellationToken,
-        Action<TileJob, IDisposableReadOnlyCollection<DisposableNamedOnnxValue>> commitTile,
+        Action<TileJob, IDisposableReadOnlyCollection<DisposableNamedOnnxValue>, int> commitTile,
         IProgress<(int currentTile, int totalTiles)>? progress = null,
         bool isVideo = true,
         int retryDepth = 0)
@@ -498,13 +1731,20 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
         bool isDgpu = _currentDevice?.DeviceType == DeviceEnumerator.DeviceType.dGPU;
         int dxgiIndex = _currentDevice?.DxgiIndex ?? -1;
         int align = Math.Max(1, _modelSpec.TileAlign);
-        int minSafeTile = Math.Max(align, 96);
+        int minSafeTile = Math.Max(align, 64);
 
         if (retryDepth == 0 && isDgpu && !_modelSpec.FixedWidth.HasValue)
         {
             var locked = isVideo ? _lockedVideoTileConfig : _lockedImageTileConfig;
             if (locked.HasValue)
                 (tileSize, tilePad) = locked.Value;
+        }
+
+        // Prevent crop overflow on fixed-size models (which previously caused grid truncation)
+        if (_modelSpec.FixedWidth.HasValue && tileSize + 2 * tilePad > _modelSpec.FixedWidth.Value)
+        {
+            tilePad = Math.Min(tilePad, Math.Max(0, (_modelSpec.FixedWidth.Value - 16) / 4));
+            tileSize = Math.Max(16, _modelSpec.FixedWidth.Value - 2 * tilePad);
         }
 
         int tilesX = (int)Math.Ceiling((double)width / tileSize);
@@ -516,7 +1756,40 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
         int uniformAlignedW = _modelSpec.FixedWidth ?? (((uniformSpanX + align - 1) / align) * align);
         int uniformAlignedH = _modelSpec.FixedHeight ?? (((uniformSpanY + align - 1) / align) * align);
 
-        TileJob PrepareRawTile(int index)
+        // Many HAT/SCHAT/DAT/SwinIR DirectML exports fail with 80070057 on non-square attention windows
+        string mLower = _modelSpec.ModelName.ToLowerInvariant();
+        bool isUltraHeavy = mLower.Contains("schat") || mLower.Contains("hat") || mLower.Contains("swinir-l");
+        bool isHeavy = !isUltraHeavy && (mLower.Contains("dat") || mLower.Contains("swinir") || mLower.Contains("scunet") || mLower.Contains("classicalsr"));
+        if (!_modelSpec.FixedWidth.HasValue && (tilesX > 1 || tilesY > 1) &&
+            (isUltraHeavy || mLower.Contains("dat") || mLower.Contains("swinir")))
+        {
+            int sq = Math.Max(uniformAlignedW, uniformAlignedH);
+            uniformAlignedW = sq;
+            uniformAlignedH = sq;
+        }
+
+        using var vramSampler = isDgpu ? new DeviceEnumerator.DxgiVramSampler(dxgiIndex) : null;
+        DeviceEnumerator.DedicatedVramStatus? baselineVram = vramSampler?.Sample();
+
+        // Pack multiple uniform tiles into one [B, C, H, W] DirectML call when supported and VRAM allows:
+        // fills Dedicated VRAM cleanly without System RAM spill and cuts CPU-GPU fence stalls by B times.
+        int batchSize = 1;
+        if (isDgpu && _modelSpec.SupportsDynamicBatch && !_runtimeDisableBatching && totalTiles >= 2)
+        {
+            long availMb = baselineVram?.AvailableMb ?? (_currentDevice?.DedicatedVideoMemoryMb ?? 0);
+            if (isUltraHeavy)
+                batchSize = 1; // Single 256x256 HAT-Large tile already saturates GPU; batching spills 12 GB VRAM to RAM
+            else if (isHeavy)
+                batchSize = (uniformAlignedW <= 384 && availMb >= 5000) ? 2 : 1;
+            else
+                batchSize = availMb >= 7000 ? 4 : (availMb >= 3500 ? 2 : 1);
+
+            batchSize = Math.Clamp(batchSize, 1, totalTiles);
+        }
+
+        int totalBatches = Math.Max(1, (totalTiles + batchSize - 1) / batchSize);
+
+        TileJob BuildTileMeta(int index)
         {
             int ty = index / tilesX;
             int tx = index % tilesX;
@@ -532,117 +1805,192 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
             int cropH = padEndY - padStartY;
             int alignedW = _modelSpec.FixedWidth ?? Math.Max(uniformAlignedW, ((cropW + align - 1) / align) * align);
             int alignedH = _modelSpec.FixedHeight ?? Math.Max(uniformAlignedH, ((cropH + align - 1) / align) * align);
-
-            var inputs = ModelEngine.BuildPooledInputTensorsFromRgba32(
-                rgba32In, width, height, padStartX, padStartY, cropW, cropH, alignedW, alignedH, _modelSpec,
-                out float[]? rentedFp32, out Float16[]? rentedFp16);
             return new TileJob(
                 inputStartX, inputStartY, inputEndX, inputEndY,
                 padStartX, padStartY, cropW, cropH, alignedW, alignedH,
-                inputs, rentedFp32, rentedFp16);
+                inputs: null!);
         }
 
-        IDisposableReadOnlyCollection<DisposableNamedOnnxValue>? prevResults = null;
-        TileJob? prevJob = null;
-        TileJob? currJob = null;
-        using var vramSampler = isDgpu ? new DeviceEnumerator.DxgiVramSampler(dxgiIndex) : null;
+        BatchTileJob PrepareBatch(int batchIdx)
+        {
+            int startTile = batchIdx * batchSize;
+            int validCount = Math.Min(batchSize, totalTiles - startTile);
+            var metas = new TileJob[batchSize];
+            var crops = new (int PadStartX, int PadStartY, int CropW, int CropH)[batchSize];
+
+            for (int b = 0; b < batchSize; b++)
+            {
+                int tIdx = startTile + Math.Min(b, validCount - 1);
+                var m = BuildTileMeta(tIdx);
+                metas[b] = m;
+                crops[b] = (m.PadStartX, m.PadStartY, m.CropW, m.CropH);
+            }
+
+            List<NamedOnnxValue> inputs;
+            float[]? rentedFp32;
+            Float16[]? rentedFp16;
+            if (batchSize == 1)
+            {
+                var m0 = metas[0];
+                inputs = ModelEngine.BuildPooledInputTensorsFromRgba32(
+                    rgba32In, width, height, m0.PadStartX, m0.PadStartY, m0.CropW, m0.CropH,
+                    m0.AlignedW, m0.AlignedH, _modelSpec, out rentedFp32, out rentedFp16);
+            }
+            else
+            {
+                inputs = ModelEngine.BuildBatchedPooledInputTensorsFromRgba32(
+                    rgba32In, width, height, crops, uniformAlignedW, uniformAlignedH, _modelSpec,
+                    out rentedFp32, out rentedFp16);
+            }
+
+            return new BatchTileJob(metas, validCount, inputs, rentedFp32, rentedFp16);
+        }
+
+        BatchTileJob? currBatch = null;
+        var inFlightCommits = new Queue<Task>(4);
+        int completedTiles = 0;
+
         try
         {
-            currJob = totalTiles > 0 ? PrepareRawTile(0) : null;
-            DeviceEnumerator.DedicatedVramStatus? baselineVram = vramSampler?.Sample();
+            currBatch = totalTiles > 0 ? PrepareBatch(0) : null;
 
-            for (int i = 0; i < totalTiles; i++)
+            for (int bi = 0; bi < totalBatches && currBatch != null; bi++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                Task<TileJob?>? nextPrepTask = (i + 1 < totalTiles)
-                    ? CpuTopologyScheduler.RunOnEngineAsync(() => (TileJob?)PrepareRawTile(i + 1), cancellationToken)
+                // Prepare next batch completely in parallel while GPU executes current batch
+                Task<BatchTileJob?>? nextPrepTask = (bi + 1 < totalBatches)
+                    ? Task.Run(() => (BatchTileJob?)PrepareBatch(bi + 1), cancellationToken)
                     : null;
-
-                Task? prevCommitTask = null;
-                if (prevResults != null && prevJob != null)
-                {
-                    var capRes = prevResults;
-                    var capJob = prevJob;
-                    prevResults = null;
-                    prevJob = null;
-                    prevCommitTask = CpuTopologyScheduler.RunOnEngineAsync(() =>
-                    {
-                        try { commitTile(capJob, capRes); }
-                        finally { capRes.Dispose(); }
-                    });
-                }
 
                 IDisposableReadOnlyCollection<DisposableNamedOnnxValue>? currResults = null;
                 bool vramPressure = false;
+                bool batchUnsupported = false;
                 try
                 {
-                    currResults = _session!.Run(currJob!.Inputs);
+                    currResults = _session!.Run(currBatch.Inputs);
                 }
-                catch (Exception ex) when (isDgpu && IsGpuMemoryException(ex))
+                catch (Exception ex) when (isDgpu && (batchSize > 1 || IsGpuMemoryException(ex)))
                 {
-                    vramPressure = true;
-                    AppLogger.Warn("DirectML bellek sınırı yakalandı (Tile={0}x{0}): {1}", tileSize, ex.Message);
-                }
-
-                // Return the input tensor buffer to the pool as soon as inference finishes (eliminates LOH GC pauses)
-                currJob?.ReturnPooledInputs();
-
-                if (!vramPressure && vramSampler != null && (i == 0 || (i & 15) == 0))
-                {
-                    var vramAfter = vramSampler.Sample();
-                    if (vramAfter.HasValue && baselineVram.HasValue &&
-                        vramAfter.Value.NonLocalUsageMb > baselineVram.Value.NonLocalUsageMb + 384 &&
-                        tileSize > minSafeTile)
+                    if (batchSize > 1)
+                    {
+                        batchUnsupported = true;
+                        AppLogger.Warn("Toplu karo (Batch={0}) bu modelde/VRAM'de desteklenmedi, Batch=1 ile devam ediliyor: {1}", batchSize, ex.Message);
+                    }
+                    else
                     {
                         vramPressure = true;
+                        AppLogger.Warn("DirectML bellek/parametre sınırı yakalandı (Tile={0}x{0}): {1}", tileSize, ex.Message);
                     }
                 }
 
-                if (vramPressure)
+                // Return input tensor immediately after Run() so LOH stays zero-pressure
+                currBatch.ReturnPooledInputs();
+
+                // Only shrink on REAL System RAM spill: Dedicated VRAM must actually be full AND NonLocal must rise >512 MB
+                if (!vramPressure && !batchUnsupported && vramSampler != null && (bi <= 2 || (bi & 15) == 15))
                 {
-                    if (!_modelSpec.FixedWidth.HasValue && tileSize > minSafeTile && retryDepth < 5)
+                    var vramAfter = vramSampler.Sample();
+                    if (vramAfter.HasValue && baselineVram.HasValue)
                     {
-                        if (nextPrepTask != null)
+                        long nonLocalDeltaMb = vramAfter.Value.NonLocalUsageMb - baselineVram.Value.NonLocalUsageMb;
+                        bool dedicatedFull = vramAfter.Value.AvailableMb <= 128 || vramAfter.Value.CurrentUsageMb >= vramAfter.Value.BudgetMb;
+                        // NVIDIA WDDM spills large contiguous CUDA/TensorRT workspace blocks into Shared System RAM
+                        // even while AvailableMb is still >128 MB; catch any >384 MB NonLocal jump directly.
+                        bool spilledToRam = nonLocalDeltaMb > 384 || (dedicatedFull && nonLocalDeltaMb > 128);
+                        if (spilledToRam)
                         {
-                            try { nextPrepTask.GetAwaiter().GetResult()?.ReturnPooledInputs(); } catch { }
+                            if (batchSize > 1) batchUnsupported = true;
+                            else if (tileSize > minSafeTile) vramPressure = true;
                         }
-                        if (prevCommitTask != null) { try { prevCommitTask.GetAwaiter().GetResult(); } catch { } }
-                        currResults?.Dispose();
-                        int step = Math.Max(align * 2, ((int)(tileSize * 0.12) / align) * align);
+                    }
+                }
+
+                if (batchUnsupported || vramPressure)
+                {
+                    if (nextPrepTask != null)
+                    {
+                        try { nextPrepTask.GetAwaiter().GetResult()?.ReturnPooledInputs(); } catch { }
+                    }
+                    while (inFlightCommits.Count > 0)
+                    {
+                        try { inFlightCommits.Dequeue().GetAwaiter().GetResult(); } catch { }
+                    }
+                    currResults?.Dispose();
+
+                    if (batchUnsupported && retryDepth < 6)
+                    {
+                        _runtimeDisableBatching = true;
+                        UpscaleRawTiledCore(rgba32In, width, height, tileSize, tilePad, cancellationToken, commitTile, progress, isVideo, retryDepth + 1);
+                        return;
+                    }
+
+                    if (!_modelSpec.FixedWidth.HasValue && tileSize > minSafeTile && retryDepth < 6)
+                    {
+                        // Gentle 12% step-down + persist safe tile + reopen session so CUDA/DirectML releases spilled arena blocks
+                        int step = Math.Max(align, ((int)(tileSize * 0.12) / align) * align);
                         int shrunk = Math.Max(minSafeTile, ((tileSize - step) / align) * align);
                         if (shrunk >= tileSize) shrunk = Math.Max(minSafeTile, tileSize - align);
                         int shrunkPad = Math.Min(tilePad, Math.Max(8, shrunk / 8));
                         _runtimeMaxTileCap = shrunk;
                         if (isVideo) _lockedVideoTileConfig = (shrunk, shrunkPad);
                         else _lockedImageTileConfig = (shrunk, shrunkPad);
+                        TileCalibrationCache.Save(BuildTileCacheKey(isVideo), shrunk, shrunkPad);
+                        AppLogger.Warn("VRAM taşma koruması: Karo {0}x{0} -> {1}x{1} küçültülüp önbelleğe kaydedildi; oturum yenileniyor...", tileSize, shrunk);
+                        ReloadSessionForVramReset();
                         UpscaleRawTiledCore(rgba32In, width, height, shrunk, shrunkPad, cancellationToken, commitTile, progress, isVideo, retryDepth + 1);
                         return;
                     }
+
                     if (currResults == null)
-                        throw new OutOfMemoryException("GPU belleği minimum karo boyutunda da yetersiz kaldı.");
+                        throw new OutOfMemoryException("GPU belleği veya DirectML tensör sınırı minimum karo boyutunda da aşıldı.");
                 }
 
-                if (prevCommitTask != null)
-                    prevCommitTask.GetAwaiter().GetResult();
+                // Dispatch CPU commit completely asynchronously so the GPU immediately starts the next batch!
+                // Bound queue depth to 3 to keep RAM flat without ever blocking the GPU on normal tiles.
+                if (currResults != null)
+                {
+                    var capBatch = currBatch;
+                    var capRes = currResults;
+                    inFlightCommits.Enqueue(Task.Run(() =>
+                    {
+                        try
+                        {
+                            for (int b = 0; b < capBatch.ValidCount; b++)
+                                commitTile(capBatch.Tiles[b], capRes, b);
+                        }
+                        finally
+                        {
+                            capRes.Dispose();
+                        }
+                    }));
 
-                prevJob = currJob;
-                prevResults = currResults;
-                currJob = nextPrepTask != null ? nextPrepTask.GetAwaiter().GetResult() : null;
-                progress?.Report((i + 1, totalTiles));
+                    while (inFlightCommits.Count >= 3)
+                        inFlightCommits.Dequeue().GetAwaiter().GetResult();
+                }
+
+                completedTiles += currBatch.ValidCount;
+                currBatch = nextPrepTask != null ? nextPrepTask.GetAwaiter().GetResult() : null;
+                progress?.Report((Math.Min(completedTiles, totalTiles), totalTiles));
             }
 
-            if (prevResults != null && prevJob != null)
+            while (inFlightCommits.Count > 0)
+                inFlightCommits.Dequeue().GetAwaiter().GetResult();
+
+            if (isDgpu && !_modelSpec.FixedWidth.HasValue && totalTiles > 0)
             {
-                try { commitTile(prevJob, prevResults); }
-                finally { prevResults.Dispose(); prevResults = null; }
+                string cacheKey = BuildTileCacheKey(isVideo);
+                if (retryDepth > 0 || !TileCalibrationCache.TryGet(cacheKey, out _))
+                    TileCalibrationCache.Save(cacheKey, tileSize, tilePad);
             }
         }
         finally
         {
-            currJob?.ReturnPooledInputs();
-            prevJob?.ReturnPooledInputs();
-            prevResults?.Dispose();
+            currBatch?.ReturnPooledInputs();
+            while (inFlightCommits.Count > 0)
+            {
+                try { inFlightCommits.Dequeue().GetAwaiter().GetResult(); } catch { }
+            }
         }
     }
 
@@ -711,7 +2059,10 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
 
         byte[] rgba32In = System.Buffers.ArrayPool<byte>.Shared.Rent(width * height * 4);
         byte[] workBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(rawW * rawH * 4);
+        // Every pixel of workBuf is overwritten by tiles; skip zeroing 32-256MB before GPU starts.
         byte[]? resizedBuf = null;
+        bool scaleVerified = false;
+        bool loggedNanWarn = false;
 
         try
         {
@@ -724,7 +2075,7 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
             {
                 byte* sBase = (byte*)srcData.Scan0;
                 int sStride = srcData.Stride;
-                Parallel.For(0, height, CpuTopologyScheduler.EngineParallelOptions, row =>
+                Parallel.For(0, height, row =>
                 {
                     fixed (byte* dstPtr = rgba32In)
                     {
@@ -737,22 +2088,107 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
                 rgbSource.UnlockBits(srcData);
             }
 
-            UpscaleRawTiledCore(
-                rgba32In, width, height, tileSize, tilePad, cancellationToken,
-                commitTile: (job, results) =>
+            bool ringOkBmp = TryRunPinnedRingPipeline(
+                rgba32In, width, height, tileSize, tilePad, modelScale, cancellationToken,
+                commitPinnedTile: (job, slot, batchIndex) =>
                 {
-                    var outputValue = results.First(r => r.Name == _modelSpec.OutputName);
-                    ModelEngine.WriteTensorToRgba32(
-                        outputValue, _modelSpec, workBuf, rawW, rawH,
+                    ModelEngine.WriteRawBufferToRgba32(
+                        slot.OutputFp32, slot.OutputFp16, slot.OutW, slot.OutH, slot.OutC,
+                        _modelSpec, workBuf, rawW, rawH,
                         (job.InputStartX - job.PadStartX) * modelScale,
                         (job.InputStartY - job.PadStartY) * modelScale,
                         job.InputStartX * modelScale,
                         job.InputStartY * modelScale,
                         (job.InputEndX - job.InputStartX) * modelScale,
-                        (job.InputEndY - job.InputStartY) * modelScale);
+                        (job.InputEndY - job.InputStartY) * modelScale,
+                        batchIndex);
                 },
                 progress: progress,
-                isVideo: isVideo);
+                isVideo: isVideo,
+                out bool ringDetectedNan);
+
+            if (ringDetectedNan)
+                loggedNanWarn = true;
+
+            if (!ringOkBmp)
+            {
+                UpscaleRawTiledCore(
+                    rgba32In, width, height, tileSize, tilePad, cancellationToken,
+                    commitTile: (job, results, batchIndex) =>
+                    {
+                        var outputValue = results.First(r => r.Name == _modelSpec.OutputName);
+                        if (!scaleVerified)
+                        {
+                            lock (rgba32In)
+                            {
+                                if (!scaleVerified)
+                                {
+                                    int actualScale = ModelEngine.DetectActualOutputScale(outputValue, _modelSpec, job.AlignedW, out bool hasNan);
+                                    if (hasNan && !loggedNanWarn)
+                                    {
+                                        loggedNanWarn = true;
+                                        AppLogger.Warn("UYARI: '{0}' modeli {1} üzerinde FP16 NaN taşması üretti (simsiyah çıktı). Otomatik kurtarma başlatılıyor...", _modelSpec.ModelName, ActiveBackendName);
+                                    }
+                                    if (actualScale != modelScale)
+                                    {
+                                        AppLogger.Warn("Model gerçek ölçeği düzeltildi: {0}x -> {1}x ({2})", modelScale, actualScale, _modelSpec.ModelName);
+                                        modelScale = actualScale;
+                                        rawW = width * modelScale;
+                                        rawH = height * modelScale;
+                                        System.Buffers.ArrayPool<byte>.Shared.Return(workBuf);
+                                        workBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(rawW * rawH * 4);
+                                    }
+                                    scaleVerified = true;
+                                }
+                            }
+                        }
+                        ModelEngine.WriteTensorToRgba32(
+                            outputValue, _modelSpec, workBuf, rawW, rawH,
+                            (job.InputStartX - job.PadStartX) * modelScale,
+                            (job.InputStartY - job.PadStartY) * modelScale,
+                            job.InputStartX * modelScale,
+                            job.InputStartY * modelScale,
+                            (job.InputEndX - job.InputStartX) * modelScale,
+                            (job.InputEndY - job.InputStartY) * modelScale,
+                            batchIndex);
+                    },
+                    progress: progress,
+                    isVideo: isVideo);
+            }
+
+            if (!loggedNanWarn)
+            {
+                // Final safety net: compare sampled brightness of input vs output RGBA buffers
+                byte inMax = 0, outMax = 0;
+                int inPixels = width * height;
+                int inStep = Math.Max(1, (inPixels / 512) | 1);
+                for (int p = 0; p < inPixels; p += inStep)
+                {
+                    int off = p * 4;
+                    byte m = Math.Max(rgba32In[off], Math.Max(rgba32In[off + 1], rgba32In[off + 2]));
+                    if (m > inMax) inMax = m;
+                }
+                int outPixels = rawW * rawH;
+                int outStep = Math.Max(1, (outPixels / 512) | 1);
+                for (int p = 0; p < outPixels; p += outStep)
+                {
+                    int off = p * 4;
+                    byte m = Math.Max(workBuf[off], Math.Max(workBuf[off + 1], workBuf[off + 2]));
+                    if (m > outMax) outMax = m;
+                }
+                AppLogger.Info("Çıktı parlaklık kontrolü [{0}]: girişMax={1}, çıkışMax={2}", ActiveBackendName, inMax, outMax);
+                if (inMax > 15 && outMax <= 2)
+                {
+                    loggedNanWarn = true;
+                    AppLogger.Warn("UYARI: '{0}' modeli {1} üzerinde simsiyah çıktı üretti (girişMax={2}, çıkışMax={3}). Otomatik kurtarma başlatılıyor...",
+                        _modelSpec.ModelName, ActiveBackendName, inMax, outMax);
+                }
+            }
+
+            if (loggedNanWarn && TryRecoverFromDirectMlFp16Nan())
+            {
+                return UpscaleBitmapViaRawPool(rgbSource, scaleFactor, tileSize, tilePad, progress, cancellationToken, isVideo);
+            }
 
             byte[] finalRgba = workBuf;
             if (rawW != targetW || rawH != targetH)
@@ -771,7 +2207,7 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
             {
                 byte* dBase = (byte*)outData.Scan0;
                 int dStride = outData.Stride;
-                Parallel.For(0, targetH, CpuTopologyScheduler.EngineParallelOptions, row =>
+                Parallel.For(0, targetH, row =>
                 {
                     byte* dRow = dBase + (long)row * dStride;
                     int sOff = row * targetW * 4;
@@ -1057,11 +2493,12 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
                         int shrunkPad = Math.Min(tilePad, Math.Max(8, shrunk / 8));
                         if (_lockedVideoTileConfig.HasValue) _lockedVideoTileConfig = (shrunk, shrunkPad);
                         if (_lockedImageTileConfig.HasValue) _lockedImageTileConfig = (shrunk, shrunkPad);
-                        AppLogger.Warn("VRAM taşma koruması: Karo boyutu {0}x{0} -> {1}x{1} (align={2}) düşürülerek devam ediliyor.", tileSize, shrunk, align);
+                        TileCalibrationCache.Save(BuildTileCacheKey(isVideo), shrunk, shrunkPad);
+                        AppLogger.Warn("VRAM taşma koruması: Karo boyutu {0}x{0} -> {1}x{1} (align={2}) düşürülüp önbelleğe kaydedildi; oturum yenileniyor...", tileSize, shrunk, align);
 
                         rawUpscaled.Dispose();
                         rawUpscaled = null!;
-                        GC.Collect(0);
+                        ReloadSessionForVramReset();
                         return UpscaleRgbTiledCore(
                             rgbSource, scaleFactor, shrunk, shrunkPad, progress, cancellationToken,
                             retryDepth + 1, temporalFrames, pairFrame, timestep, isVideo);
@@ -1129,6 +2566,8 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
             || msg.Contains("8007000E", StringComparison.OrdinalIgnoreCase)
             || msg.Contains("E_OUTOFMEMORY", StringComparison.OrdinalIgnoreCase)
             || msg.Contains("887A0005", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("80070057", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("E_INVALIDARG", StringComparison.OrdinalIgnoreCase)
             || msg.Contains("alloc", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -1222,13 +2661,28 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
     {
         DisposeSession();
         _runtimeMaxTileCap = null;
+        _runtimeDisableBatching = false;
         _currentDevice = null;
         ActiveBackendName = "None";
         AppLogger.Info("Oturum kapatıldı: VRAM ve model belleği serbest bırakıldı.");
     }
 
+    private void ClearCachedRingSlots()
+    {
+        if (_cachedRingSlots != null)
+        {
+            foreach (var s in _cachedRingSlots)
+            {
+                try { s.Dispose(); } catch { }
+            }
+            _cachedRingSlots = null;
+            _cachedRingKey = default;
+        }
+    }
+
     private void DisposeSession()
     {
+        ClearCachedRingSlots();
         _session?.Dispose();
         _session = null;
     }
@@ -1250,4 +2704,102 @@ public record ModelInfo
 
     public string InputDimensionsString => string.Join(" × ", InputDimensions);
     public string OutputDimensionsString => string.Join(" × ", OutputDimensions);
+}
+
+internal static class TileCalibrationCache
+{
+    public sealed record Entry(int TileSize, int TilePad);
+
+    private static readonly object _lock = new();
+    private static Dictionary<string, Entry>? _entries;
+
+    private static string CacheFilePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "LocalAIUpscaler",
+        "tile_cache.json");
+
+    public static bool TryGet(string key, out Entry entry)
+    {
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            if (_entries != null && _entries.TryGetValue(key, out var found) && found.TileSize >= 32)
+            {
+                entry = found;
+                return true;
+            }
+        }
+        entry = default!;
+        return false;
+    }
+
+    public static void Save(string key, int tileSize, int tilePad)
+    {
+        if (string.IsNullOrWhiteSpace(key) || tileSize < 32)
+            return;
+
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            _entries ??= new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+            if (_entries.TryGetValue(key, out var existing) &&
+                existing.TileSize == tileSize &&
+                existing.TilePad == tilePad)
+            {
+                return;
+            }
+
+            _entries[key] = new Entry(tileSize, tilePad);
+            PersistLocked();
+        }
+    }
+
+    private static void EnsureLoadedLocked()
+    {
+        if (_entries != null)
+            return;
+
+        _entries = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            string path = CacheFilePath;
+            if (!File.Exists(path))
+                return;
+
+            string json = File.ReadAllText(path);
+            var loaded = JsonSerializer.Deserialize<Dictionary<string, Entry>>(json);
+            if (loaded != null)
+            {
+                foreach (var kv in loaded)
+                {
+                    if (kv.Value != null && kv.Value.TileSize >= 32)
+                        _entries[kv.Key] = kv.Value;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Debug("tile_cache.json okunamadı (sıfırdan oluşturulacak): {0}", ex.Message);
+        }
+    }
+
+    private static void PersistLocked()
+    {
+        try
+        {
+            string path = CacheFilePath;
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            string tmp = path + ".tmp";
+            string json = JsonSerializer.Serialize(_entries, new JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllText(tmp, json);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Debug("tile_cache.json yazılamadı: {0}", ex.Message);
+        }
+    }
 }

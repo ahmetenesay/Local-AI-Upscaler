@@ -30,7 +30,7 @@
 
     <Feature Id="MainFeature"
              Title="Local AI Upscaler (Core + LAIU CLI)"
-             Description="Core application, FFmpeg 61, DirectML/OpenVINO runtimes, 25 language packs, and System PATH entry for LAIU CLI."
+             Description="Core application, FFmpeg 61, TensorRT/CUDA/OpenVINO/ROCm/QNN runtimes, 25 language packs, and System PATH entry for LAIU CLI."
              Level="1"
              AllowAbsent="no">
       <ComponentGroupRef Id="PublishedFiles" />

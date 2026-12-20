@@ -2,6 +2,10 @@
 src/main/models-onnx/
 models-onnx/
 
+# Native runtime binaries & local archives
+src/main/binaries/
+src/main/cs.zip
+
 # Build & Publish outputs
 bin/
 obj/

@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Net.Http;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace LocalAIUpscaler;
@@ -12,7 +14,8 @@ public sealed record UpdateCheckResult(
     string? TagName,
     string? MsiDownloadUrl,
     long MsiSizeBytes,
-    string? ReleaseNotesUrl);
+    string? ReleaseNotesUrl,
+    string? ExpectedSha256 = null);
 
 /// <summary>
 /// Checks GitHub Releases (ahmetenesay/Local-AI-Upscaler) for a newer version
@@ -50,8 +53,12 @@ public static class AutoUpdater
             if (latest == null)
                 return new UpdateCheckResult(false, current, null, tag, null, 0, htmlUrl);
 
+            string archToken = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "x64";
             string? msiUrl = null;
             long msiSize = 0;
+            string? expectedSha256 = null;
+            int bestScore = -1;
+
             if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
             {
                 foreach (var asset in assets.EnumerateArray())
@@ -60,16 +67,30 @@ public static class AutoUpdater
                     if (!name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
                         continue;
 
-                    msiUrl = asset.TryGetProperty("browser_download_url", out var dEl) ? dEl.GetString() : null;
+                    bool matchesArch = name.Contains(archToken, StringComparison.OrdinalIgnoreCase);
+                    bool wrongArch = archToken == "x64"
+                        ? name.Contains("arm64", StringComparison.OrdinalIgnoreCase)
+                        : (name.Contains("x64", StringComparison.OrdinalIgnoreCase) && !name.Contains("arm64", StringComparison.OrdinalIgnoreCase));
+                    if (wrongArch)
+                        continue;
+
+                    int score = (matchesArch ? 10 : 0) + (name.Contains("lite", StringComparison.OrdinalIgnoreCase) ? 5 : 0);
+                    if (score <= bestScore)
+                        continue;
+
+                    string? candUrl = asset.TryGetProperty("browser_download_url", out var dEl) ? dEl.GetString() : null;
+                    if (!IsTrustedDownloadUrl(candUrl))
+                        continue;
+
+                    bestScore = score;
+                    msiUrl = candUrl;
                     msiSize = asset.TryGetProperty("size", out var sEl) ? sEl.GetInt64() : 0;
-                    // Prefer lite MSI when multiple MSI assets exist
-                    if (name.Contains("lite", StringComparison.OrdinalIgnoreCase))
-                        break;
+                    expectedSha256 = ExtractSha256Digest(asset);
                 }
             }
 
             bool isNewer = CompareMajorMinorBuild(latest, current) > 0 && !string.IsNullOrWhiteSpace(msiUrl);
-            return new UpdateCheckResult(isNewer, current, latest, tag, msiUrl, msiSize, htmlUrl);
+            return new UpdateCheckResult(isNewer, current, latest, tag, msiUrl, msiSize, htmlUrl, expectedSha256);
         }
         catch (Exception ex)
         {
@@ -83,10 +104,10 @@ public static class AutoUpdater
         IProgress<double>? progress = null,
         CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(update.MsiDownloadUrl))
-            throw new InvalidOperationException("No MSI download URL available for this release.");
+        if (string.IsNullOrWhiteSpace(update.MsiDownloadUrl) || !IsTrustedDownloadUrl(update.MsiDownloadUrl))
+            throw new InvalidOperationException("No trusted MSI download URL available for this release.");
 
-        string safeTag = (update.TagName ?? "latest").Replace(Path.DirectorySeparatorChar, '_');
+        string safeTag = SanitizeTagName(update.TagName);
         string destPath = Path.Combine(Path.GetTempPath(), $"LocalAIUpscaler-{safeTag}.msi");
         string tmpPath = destPath + ".downloading";
 
@@ -97,6 +118,7 @@ public static class AutoUpdater
         resp.EnsureSuccessStatusCode();
         long total = resp.Content.Headers.ContentLength ?? update.MsiSizeBytes;
 
+        using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         await using (var src = await resp.Content.ReadAsStreamAsync(ct))
         await using (var dst = File.Create(tmpPath))
         {
@@ -105,11 +127,20 @@ public static class AutoUpdater
             int read;
             while ((read = await src.ReadAsync(buf, ct)) > 0)
             {
+                sha256.AppendData(buf, 0, read);
                 await dst.WriteAsync(buf.AsMemory(0, read), ct);
                 readTotal += read;
                 if (total > 0)
                     progress?.Report(Math.Clamp(readTotal * 100.0 / total, 0, 100));
             }
+        }
+
+        string actualSha256 = Convert.ToHexString(sha256.GetHashAndReset()).ToLowerInvariant();
+        if (!string.IsNullOrWhiteSpace(update.ExpectedSha256)
+            && !string.Equals(actualSha256, update.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            try { File.Delete(tmpPath); } catch { }
+            throw new InvalidOperationException($"MSI SHA-256 doğrulaması başarısız! Beklenen={update.ExpectedSha256}, Alınan={actualSha256}");
         }
 
         if (File.Exists(destPath)) File.Delete(destPath);
@@ -130,6 +161,38 @@ public static class AutoUpdater
         });
         if (exitCurrentApp)
             Environment.Exit(0);
+    }
+
+    public static bool IsTrustedDownloadUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return false;
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
+        string host = uri.Host.ToLowerInvariant();
+        return host == "github.com"
+            || host == "objects.githubusercontent.com"
+            || host == "release-assets.githubusercontent.com";
+    }
+
+    public static string SanitizeTagName(string? tag)
+    {
+        if (string.IsNullOrWhiteSpace(tag))
+            return "latest";
+        var chars = tag.Where(c => char.IsLetterOrDigit(c) || c == '.' || c == '-' || c == '_').ToArray();
+        return chars.Length > 0 ? new string(chars) : "latest";
+    }
+
+    private static string? ExtractSha256Digest(JsonElement asset)
+    {
+        if (!asset.TryGetProperty("digest", out var dEl) || dEl.ValueKind != JsonValueKind.String)
+            return null;
+        string? raw = dEl.GetString();
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        const string prefix = "sha256:";
+        if (raw.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            raw = raw[prefix.Length..];
+        return raw.Length == 64 ? raw.Trim() : null;
     }
 
     public static Version? ParseTagVersion(string? tag)

@@ -37,7 +37,7 @@ public static class AppSettingsStore
 
     public sealed record AppUserSettings(
         string? ModelPath = null,
-        string Backend = "DirectML",
+        string Backend = "TensorRT",
         string? DeviceName = null,
         string EngineType = "Image",
         int ScaleFactor = 4,
@@ -59,7 +59,10 @@ public static class AppSettingsStore
         bool PreserveMetadata = true,
         bool OpenOutputOnFinish = false,
         bool ReleaseMemoryAfterFinish = true,
-        int PostCompletionPowerAction = 0);
+        int PostCompletionPowerAction = 0,
+        bool AppendUpscaledSuffix = true,
+        int AlphaCutoutMode = 1,
+        int MattingBleedThresholdPercent = 30);
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
@@ -143,7 +146,10 @@ public static class AppSettingsStore
                 PreserveMetadata: AdvancedOptionsForm.PreserveMetadata,
                 OpenOutputOnFinish: AdvancedOptionsForm.OpenOutputOnFinish,
                 ReleaseMemoryAfterFinish: AdvancedOptionsForm.ReleaseMemoryAfterFinish,
-                PostCompletionPowerAction: AdvancedOptionsForm.PostCompletionPowerAction);
+                PostCompletionPowerAction: AdvancedOptionsForm.PostCompletionPowerAction,
+                AppendUpscaledSuffix: AdvancedOptionsForm.AppendUpscaledSuffix,
+                AlphaCutoutMode: AdvancedOptionsForm.AlphaCutoutMode,
+                MattingBleedThresholdPercent: AdvancedOptionsForm.MattingBleedThresholdPercent);
 
             File.WriteAllText(SettingsPath, JsonSerializer.Serialize(data, JsonOpts));
         }
@@ -158,6 +164,30 @@ public static class AppSettingsStore
     /// skipExisting = true and autoRename = false -> shouldSkip = true (skip if target already exists).
     /// skipExisting = true and autoRename = true -> returns a unique "_2, _3..." path.
     /// </summary>
+
+    /// <summary>
+    /// Builds the output base path (without extension). When appendSuffix is disabled and the output directory
+    /// differs from the source file's directory (zero collision risk), preserves the exact 1:1 original filename.
+    /// </summary>
+    public static string BuildOutputBasePath(string sourceFilePath, string targetDir, string suffix, bool appendSuffix)
+    {
+        string stem = Path.GetFileNameWithoutExtension(sourceFilePath);
+        if (!appendSuffix)
+        {
+            try
+            {
+                string srcDir = Path.GetFullPath(Path.GetDirectoryName(sourceFilePath) ?? string.Empty)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string dstDir = Path.GetFullPath(targetDir)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (!string.Equals(srcDir, dstDir, StringComparison.OrdinalIgnoreCase))
+                    return Path.Combine(targetDir, stem);
+            }
+            catch { }
+        }
+        return Path.Combine(targetDir, $"{stem}_{suffix}");
+    }
+
     public static string ResolveOutputConflict(string desiredPath, bool skipExisting, bool autoRename, out bool shouldSkip)
     {
         shouldSkip = false;

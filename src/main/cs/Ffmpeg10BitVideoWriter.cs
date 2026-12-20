@@ -463,7 +463,10 @@ public sealed unsafe class Ffmpeg10BitVideoWriter : IDisposable
     private static bool TryPick10BitPixFmt(AVCodec* codec, string codecName, out AVPixelFormat chosen)
     {
         chosen = AVPixelFormat.AV_PIX_FMT_NONE;
-        if (codec->pix_fmts == null) return false;
+#pragma warning disable CS0618 // AVCodec.pix_fmts remains supported across FFmpeg 7.x/8.x runtimes
+        AVPixelFormat* pixFmts = codec->pix_fmts;
+#pragma warning restore CS0618
+        if (pixFmts == null) return false;
 
         bool isHw = codecName.Contains("_nvenc", StringComparison.OrdinalIgnoreCase)
             || codecName.Contains("_qsv", StringComparison.OrdinalIgnoreCase)
@@ -471,9 +474,9 @@ public sealed unsafe class Ffmpeg10BitVideoWriter : IDisposable
 
         bool hasP010 = false;
         bool hasYuv420p10 = false;
-        for (int i = 0; codec->pix_fmts[i] != AVPixelFormat.AV_PIX_FMT_NONE; i++)
+        for (int i = 0; pixFmts[i] != AVPixelFormat.AV_PIX_FMT_NONE; i++)
         {
-            var f = codec->pix_fmts[i];
+            var f = pixFmts[i];
             if (f == AVPixelFormat.AV_PIX_FMT_P010LE) hasP010 = true;
             else if (f == AVPixelFormat.AV_PIX_FMT_YUV420P10LE) hasYuv420p10 = true;
         }

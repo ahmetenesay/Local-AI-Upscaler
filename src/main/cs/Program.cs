@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace LocalAIUpscaler;
@@ -101,6 +102,61 @@ public static class Loc
 
 static class Program
 {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr AddDllDirectory(string newDirectory);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetDllDirectory(string lpPathName);
+
+    private static bool IsSystemNvidiaSdkPath(string dir)
+    {
+        string norm = dir.Replace('/', '\\');
+        return norm.Contains("\\NVIDIA GPU Computing Toolkit\\CUDA", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains("\\NVIDIA\\CUDNN", StringComparison.OrdinalIgnoreCase)
+            || norm.Contains("\\NVIDIA\\TensorRT", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void RegisterNvidiaNativePaths()
+    {
+        try
+        {
+            // Strictly lock native DLL resolution to the app's own binaries folder
+            // (do NOT pull DLLs from system-installed CUDA/cuDNN/TensorRT SDKs).
+            string localBin = Path.Combine(AppContext.BaseDirectory, "binaries");
+            string srcBin = Path.Combine(Environment.CurrentDirectory, "src", "main", "binaries");
+            string? targetBin = Directory.Exists(localBin)
+                ? localBin
+                : (Directory.Exists(srcBin) ? srcBin : null);
+
+            string curPath = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Process) ?? string.Empty;
+            var filteredParts = curPath
+                .Split(';', StringSplitOptions.RemoveEmptyEntries)
+                .Where(d => !IsSystemNvidiaSdkPath(d))
+                .ToList();
+
+            if (targetBin != null)
+            {
+                filteredParts.RemoveAll(d => string.Equals(d, targetBin, StringComparison.OrdinalIgnoreCase));
+                filteredParts.Insert(0, targetBin);
+                Environment.SetEnvironmentVariable("PATH", string.Join(";", filteredParts), EnvironmentVariableTarget.Process);
+
+                try { SetDllDirectory(targetBin); } catch { }
+                try { AddDllDirectory(targetBin); } catch { }
+
+                AppLogger.Info("Yerel binaries dizini kilitlendi (sistem SDK yolları dışlandı): {0}", targetBin);
+            }
+            else
+            {
+                Environment.SetEnvironmentVariable("PATH", string.Join(";", filteredParts), EnvironmentVariableTarget.Process);
+                AppLogger.Warn("Yerel 'binaries' dizini bulunamadı; sistem SDK yolları yine de dışlandı.");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Debug("Yerel binaries yolu kilitleme uyarısı: {0}", ex.Message);
+        }
+    }
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -108,11 +164,13 @@ static class Program
         {
             CliRunner.AttachParentConsoleIfNeeded();
             try { Console.OutputEncoding = System.Text.Encoding.UTF8; } catch { }
+            RegisterNvidiaNativePaths();
             Loc.Initialize();
             return CliRunner.RunAsync(args).GetAwaiter().GetResult();
         }
 
         try { Console.OutputEncoding = System.Text.Encoding.UTF8; } catch { }
+        RegisterNvidiaNativePaths();
 
         // Initialize logger — verbose logs in Debug mode
         AppLogger.Verbose = true;

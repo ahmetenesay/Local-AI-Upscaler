@@ -38,9 +38,11 @@ public sealed class VideoProcessor : IDisposable
             {
                 string[] candidates =
                 {
-                    Path.Combine(AppContext.BaseDirectory, "ffmpeg"),
+                    Path.Combine(AppContext.BaseDirectory, "binaries"),
+                Path.Combine(AppContext.BaseDirectory, "ffmpeg"),
                     AppContext.BaseDirectory,
-                    Path.Combine(Environment.CurrentDirectory, "src", "main", "ffmpeg")
+                    Path.Combine(Environment.CurrentDirectory, "src", "main", "binaries"),
+                Path.Combine(Environment.CurrentDirectory, "src", "main", "ffmpeg")
                 };
 
                 foreach (var dir in candidates)
@@ -73,9 +75,12 @@ public sealed class VideoProcessor : IDisposable
     {
         try
         {
-            string localFfmpeg = Path.Combine(AppContext.BaseDirectory, "ffmpeg", "avcodec-61.dll");
+            string localFfmpeg = Path.Combine(AppContext.BaseDirectory, "binaries", "avcodec-61.dll");
+            string legacyFfmpeg = Path.Combine(AppContext.BaseDirectory, "ffmpeg", "avcodec-61.dll");
             string rootFfmpeg = Path.Combine(AppContext.BaseDirectory, "avcodec-61.dll");
-            string srcFfmpeg = Path.Combine(Environment.CurrentDirectory, "src", "main", "ffmpeg", "avcodec-61.dll");
+            string srcFfmpeg = Path.Combine(Environment.CurrentDirectory, "src", "main", "binaries", "avcodec-61.dll");
+            if (!File.Exists(localFfmpeg) && File.Exists(legacyFfmpeg))
+                localFfmpeg = legacyFfmpeg;
             return File.Exists(localFfmpeg) || File.Exists(rootFfmpeg) || File.Exists(srcFfmpeg);
         }
         catch

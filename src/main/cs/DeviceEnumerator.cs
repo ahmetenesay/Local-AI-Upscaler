@@ -39,6 +39,7 @@ public static class DeviceEnumerator
             0x10DE => "NVIDIA",
             0x1002 => "AMD",
             0x8086 => "Intel",
+            0x5143 or 0x4D4F => "Qualcomm",
             0x1414 => "Microsoft",
             _ => "Bilinmiyor"
         };
@@ -456,6 +457,10 @@ public static class DeviceEnumerator
                     return DeviceType.iGPU;
                 return DeviceType.dGPU;
 
+            case 0x5143: // Qualcomm (Adreno)
+            case 0x4D4F: // Qualcomm (ACPI)
+                return DeviceType.iGPU;
+
             case 0x8086: // Intel
                 // Intel Arc dGPU (standalone cards: A750, A770, etc.)
                 if (name.Contains("Arc", StringComparison.OrdinalIgnoreCase))
@@ -481,12 +486,155 @@ public static class DeviceEnumerator
     {
         var list = new List<DeviceInfo>();
         var lz = LevelZeroInterop.EnumerateDevices();
-        var (_, totalRamBytes) = GetCpuAndRamViaWmi();
+        var (cpuName, totalRamBytes) = GetCpuAndRamViaWmi();
 
         // System shared memory pool (default: 50% of RAM or Level Zero iGPU shared size)
         long defaultSharedBytes = totalRamBytes > 0 ? totalRamBytes / 2 : 16L * 1024 * 1024 * 1024;
         var lzSharedPool = lz.FirstOrDefault(x => x.SharedBytes > 0)?.SharedBytes ?? defaultSharedBytes;
 
+        // 1. Primary: enumerate via Intel.ML.OnnxRuntime.EP.OpenVINO Plugin EP (OrtEnv.GetEpDevices)
+        var epDevices = OpenVinoEpManager.GetOpenVinoEpDevices();
+        if (epDevices.Count > 0)
+        {
+            // Fast DXGI-only lookup for exact Intel GPU friendly names & VRAM (no WMI re-scan)
+            var dxgiGpus = new List<DeviceInfo>();
+            try
+            {
+                using var fac = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+                for (uint idx = 0; fac.EnumAdapters1(idx, out IDXGIAdapter1? ad).Success; idx++)
+                {
+                    if (ad == null) continue;
+                    using (ad)
+                    {
+                        var desc = ad.Description1;
+                        if ((desc.Flags & AdapterFlags.Software) != AdapterFlags.None) continue;
+                        long ded = (long)(ulong)desc.DedicatedVideoMemory;
+                        long shr = (long)(ulong)desc.SharedSystemMemory;
+                        dxgiGpus.Add(new DeviceInfo
+                        {
+                            DxgiIndex = (int)idx,
+                            Name = desc.Description.Trim(),
+                            VendorId = (int)desc.VendorId,
+                            DeviceId = (int)desc.DeviceId,
+                            DedicatedVideoMemoryBytes = ded,
+                            SharedSystemMemoryBytes = shr,
+                            DeviceType = ClassifyDevice((int)desc.VendorId, desc.Description, ded, shr)
+                        });
+                    }
+                }
+            }
+            catch { }
+
+            int gpuOrdinal = 0;
+            foreach (var ep in epDevices)
+            {
+                var hw = ep.HardwareDevice;
+                uint vendorId = hw.VendorId;
+                uint deviceId = hw.DeviceId;
+
+                if (hw.Type == Microsoft.ML.OnnxRuntime.OrtHardwareDeviceType.CPU)
+                {
+                    int cpuVendor = vendorId != 0 ? (int)vendorId
+                        : (cpuName.Contains("Intel", StringComparison.OrdinalIgnoreCase) ? 0x8086
+                        : cpuName.Contains("AMD", StringComparison.OrdinalIgnoreCase) ? 0x1002 : 0);
+
+                    list.Add(new DeviceInfo
+                    {
+                        DxgiIndex = -3,
+                        OvDeviceId = "CPU",
+                        Name = cpuName,
+                        VendorId = cpuVendor,
+                        DeviceId = (int)deviceId,
+                        DeviceType = DeviceType.CPU,
+                        SharedSystemMemoryBytes = totalRamBytes,
+                        DedicatedVideoMemoryBytes = 0,
+                        SupportsDirectML = false
+                    });
+                    AppLogger.Info("✓ OpenVINO Plugin EP cihazı: CPU → {0} ({1} MB RAM)", cpuName, totalRamBytes / (1024 * 1024));
+                }
+                else if (hw.Type == Microsoft.ML.OnnxRuntime.OrtHardwareDeviceType.NPU)
+                {
+                    var npuLz = lz.FirstOrDefault(x => x.IsNpu)
+                             ?? lz.FirstOrDefault(x => x.Name.Contains("AI Boost", StringComparison.OrdinalIgnoreCase));
+                    string npuName = (npuLz != null && !string.IsNullOrWhiteSpace(npuLz.Name))
+                        ? npuLz.Name
+                        : "Intel(R) AI Boost NPU";
+                    long sharedMem = (npuLz != null && npuLz.SharedBytes > 0) ? npuLz.SharedBytes : lzSharedPool;
+
+                    list.Add(new DeviceInfo
+                    {
+                        DxgiIndex = -3,
+                        OvDeviceId = "NPU",
+                        Name = npuName,
+                        VendorId = vendorId != 0 ? (int)vendorId : 0x8086,
+                        DeviceId = (int)deviceId,
+                        DeviceType = DeviceType.NPU,
+                        SharedSystemMemoryBytes = sharedMem,
+                        DedicatedVideoMemoryBytes = 0,
+                        SupportsDirectML = false
+                    });
+                    AppLogger.Info("✓ OpenVINO Plugin EP cihazı: NPU → {0} ({1} MB Shared)", npuName, sharedMem / (1024 * 1024));
+                }
+                else if (hw.Type == Microsoft.ML.OnnxRuntime.OrtHardwareDeviceType.GPU)
+                {
+                    // OpenVINO GPU engine is exclusively for Intel microarchitectures (0x8086)
+                    bool isIntel = vendorId == 0x8086u ||
+                                   (hw.Vendor?.Contains("Intel", StringComparison.OrdinalIgnoreCase) ?? false);
+                    if (!isIntel)
+                    {
+                        AppLogger.Debug("OpenVINO Plugin EP ön süzme: Intel dışı GPU elendi -> Vendor={0} (0x{1:X4})", hw.Vendor ?? "Unknown", vendorId);
+                        continue;
+                    }
+
+                    string ovId = $"GPU.{gpuOrdinal}";
+                    gpuOrdinal++;
+
+                    // Match with DXGI or Level Zero for exact name, iGPU/dGPU class, and memory
+                    var dxMatch = dxgiGpus.FirstOrDefault(g => g.VendorId == 0x8086 && deviceId != 0 && g.DeviceId == (int)deviceId)
+                               ?? dxgiGpus.FirstOrDefault(g => g.VendorId == 0x8086);
+                    var lzMatch = lz.FirstOrDefault(x => x.IsGpu && dxMatch != null &&
+                                    x.Name.Length > 0 && dxMatch.Name.Contains(x.Name, StringComparison.OrdinalIgnoreCase))
+                               ?? lz.FirstOrDefault(x => x.IsGpu);
+
+                    string gpuName = dxMatch?.Name
+                                  ?? (lzMatch != null && !string.IsNullOrWhiteSpace(lzMatch.Name) ? lzMatch.Name : $"Intel GPU ({ovId})");
+                    bool isDiscrete = dxMatch != null
+                        ? dxMatch.DeviceType == DeviceType.dGPU
+                        : (lzMatch != null ? !lzMatch.Integrated : gpuName.Contains("Arc", StringComparison.OrdinalIgnoreCase));
+
+                    var devType = isDiscrete ? DeviceType.dGPU : DeviceType.iGPU;
+                    long dedicatedMem = dxMatch?.DedicatedVideoMemoryBytes > 0 ? dxMatch.DedicatedVideoMemoryBytes
+                                      : (lzMatch?.DedicatedBytes ?? 0);
+                    long sharedMem = dxMatch?.SharedSystemMemoryBytes > 0 ? dxMatch.SharedSystemMemoryBytes
+                                   : (lzMatch?.SharedBytes > 0 ? lzMatch.SharedBytes : lzSharedPool);
+
+                    list.Add(new DeviceInfo
+                    {
+                        DxgiIndex = dxMatch?.DxgiIndex ?? -3,
+                        OvDeviceId = ovId,
+                        Name = gpuName,
+                        VendorId = 0x8086,
+                        DeviceId = (int)deviceId,
+                        DeviceType = devType,
+                        DedicatedVideoMemoryBytes = dedicatedMem,
+                        SharedSystemMemoryBytes = sharedMem,
+                        SupportsDirectML = false
+                    });
+
+                    long reportMem = (dedicatedMem > 0 ? dedicatedMem : sharedMem) / (1024 * 1024);
+                    string reportKind = dedicatedMem > 0 ? "VRAM" : "Shared";
+                    AppLogger.Info("✓ OpenVINO Plugin EP cihazı: {0} → {1} ({2}, {3} MB {4})", ovId, gpuName, devType, reportMem, reportKind);
+                }
+            }
+
+            if (list.Count > 0)
+            {
+                list.Sort((a, b) => a.SortPriority.CompareTo(b.SortPriority));
+                return list;
+            }
+        }
+
+        // 2. Fallback: legacy OpenVINO C API (openvino_c.dll) if Plugin EP returned nothing
         foreach (var d in OpenVinoInterop.EnumerateDevices())
         {
             var up = d.Id.ToUpperInvariant();
@@ -500,9 +648,6 @@ public static class DeviceEnumerator
                        : d.FullName.Contains("AMD", StringComparison.OrdinalIgnoreCase) || d.FullName.Contains("Radeon", StringComparison.OrdinalIgnoreCase) ? 0x1002
                        : d.FullName.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase) ? 0x10DE : 0;
 
-            // Intel / GenuineIntel pre-filtering:
-            // OpenVINO GPU/NPU engines are compiled exclusively for Intel microarchitectures.
-            // NVIDIA and AMD GPUs listed via OpenCL ICD are filtered out to prevent compilation/kernel errors.
             if (type is DeviceType.iGPU or DeviceType.dGPU or DeviceType.NPU)
             {
                 bool isIntel = vendor == 0x8086 ||
@@ -526,16 +671,12 @@ public static class DeviceEnumerator
             }
             else if (type == DeviceType.NPU)
             {
-                // Level Zero NPU matching (CoreType == 5 / VPU)
                 var npuLz = lz.FirstOrDefault(x => x.IsNpu)
                          ?? lz.FirstOrDefault(x => x.Name.Contains("AI Boost", StringComparison.OrdinalIgnoreCase));
-
-                // NPU is an integrated accelerator and uses shared system memory
                 sharedMem = (npuLz != null && npuLz.SharedBytes > 0) ? npuLz.SharedBytes : lzSharedPool;
             }
             else if (type is DeviceType.iGPU or DeviceType.dGPU)
             {
-                // Level Zero GPU matching
                 var gpuLz = lz.FirstOrDefault(x => x.IsGpu &&
                                 (x.Name.Length > 0 && d.FullName.Contains(x.Name, StringComparison.OrdinalIgnoreCase) ||
                                  x.Name.Contains("Graphics", StringComparison.OrdinalIgnoreCase) && d.FullName.Contains("Graphics", StringComparison.OrdinalIgnoreCase)))
@@ -543,13 +684,10 @@ public static class DeviceEnumerator
 
                 if (gpuLz != null)
                 {
-                    if (gpuLz.DedicatedBytes > 0)
-                        dedicatedMem = gpuLz.DedicatedBytes;
-                    if (gpuLz.SharedBytes > 0)
-                        sharedMem = gpuLz.SharedBytes;
+                    if (gpuLz.DedicatedBytes > 0) dedicatedMem = gpuLz.DedicatedBytes;
+                    if (gpuLz.SharedBytes > 0) sharedMem = gpuLz.SharedBytes;
                 }
 
-                // If Level Zero did not provide a value or it is an NVIDIA/AMD card, use the value from OpenVINO
                 if (dedicatedMem == 0 && sharedMem == 0)
                 {
                     if (type == DeviceType.iGPU)

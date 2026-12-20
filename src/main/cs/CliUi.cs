@@ -229,7 +229,7 @@ public static class CliUi
                 }
                 else if (d.DxgiIndex == -2)
                 {
-                    // NPU (Intel AI Boost / DirectML preview) uses shared system memory pool
+                    // NPU (Intel AI Boost / Qualcomm Hexagon) uses shared system memory pool
                     sb.AppendLine($"{v} {Pad($"[NPU ] {d.Name}  (Shared RAM: {sysUsed:F1}/{sysTot:F1} GB)")} {v}");
                 }
             }

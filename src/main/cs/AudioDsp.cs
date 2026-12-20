@@ -32,6 +32,23 @@ public static class AudioDsp
         return win;
     }
 
+    /// <summary>
+    /// Creates a zero-padded periodic Hann window of length <paramref name="winSize"/> centered inside
+    /// an <paramref name="fftSize"/>-sample FFT frame (matches PyTorch torch.stft(n_fft, hop_length, win_length)).
+    /// </summary>
+    public static float[] CreateZeroPaddedPeriodicHannWindow(int fftSize, int winSize)
+    {
+        if (winSize <= 0 || winSize >= fftSize)
+            return CreatePeriodicHannWindow(fftSize);
+
+        float[] win = new float[fftSize];
+        int leftPad = (fftSize - winSize) / 2;
+        double scale = (2.0 * Math.PI) / winSize;
+        for (int i = 0; i < winSize; i++)
+            win[leftPad + i] = (float)(0.5 * (1.0 - Math.Cos(scale * i)));
+        return win;
+    }
+
     public static float[] CreateSymmetricHannWindow(int n)
     {
         float[] win = new float[n];
@@ -213,11 +230,16 @@ public static class AudioDsp
         float[] padded = new float[paddedLen];
         Array.Copy(signal, 0, padded, pad, signal.Length);
 
-        // Prevent start/end click with reflect padding
+        // Prevent start/end click with symmetric reflect padding
         for (int i = 0; i < pad && i < signal.Length; i++)
         {
             int srcIdx = Math.Min(signal.Length - 1, pad - i);
             padded[i] = signal[srcIdx];
+        }
+        for (int i = 0; i < pad && (pad + signal.Length + i) < paddedLen; i++)
+        {
+            int srcIdx = Math.Max(0, signal.Length - 2 - i);
+            padded[pad + signal.Length + i] = signal[srcIdx];
         }
 
         int numFrames = Math.Max(1, ((paddedLen - fftSize) / hopSize) + 1);
@@ -318,15 +340,25 @@ public static class AudioDsp
         return result;
     }
 
-    public static float[,] BuildMelFilterbank(int sampleRate, int fftSize, int nMels, float fMin = 0f, float? fMax = null, bool slaneyNorm = true)
+    public static float[,] BuildMelFilterbank(int sampleRate, int fftSize, int nMels, float fMin = 0f, float? fMax = null, bool slaneyNorm = true, bool useSlaneyScale = true)
     {
         float nyquist = sampleRate * 0.5f;
         float maxFreq = fMax.HasValue ? Math.Min(fMax.Value, nyquist) : nyquist;
         int nBins = fftSize / 2 + 1;
         float[,] fb = new float[nMels, nBins];
 
-        static double HzToMel(double hz) => 2595.0 * Math.Log10(1.0 + hz / 700.0);
-        static double MelToHz(double mel) => 700.0 * (Math.Pow(10.0, mel / 2595.0) - 1.0);
+        const double fSp = 200.0 / 3.0;
+        const double minLogHz = 1000.0;
+        const double minLogMel = minLogHz / fSp;
+        double logStep = Math.Log(6.4) / 27.0;
+
+        double HzToMel(double hz) => useSlaneyScale
+            ? (hz >= minLogHz ? minLogMel + Math.Log(hz / minLogHz) / logStep : hz / fSp)
+            : (2595.0 * Math.Log10(1.0 + hz / 700.0));
+
+        double MelToHz(double mel) => useSlaneyScale
+            ? (mel >= minLogMel ? minLogHz * Math.Exp(logStep * (mel - minLogMel)) : mel * fSp)
+            : (700.0 * (Math.Pow(10.0, mel / 2595.0) - 1.0));
 
         double melMin = HzToMel(fMin);
         double melMax = HzToMel(maxFreq);
@@ -387,15 +419,307 @@ public static class AudioDsp
             }
         }
 
-        if (globalPeak > 1e-6 && (globalPeak > targetPeakLinear || globalPeak < targetPeakLinear * 0.92))
+        if (globalPeak > 1e-4 && (globalPeak > targetPeakLinear || globalPeak < targetPeakLinear * 0.92))
         {
-            float gain = (float)(targetPeakLinear / globalPeak);
+            float gain = Math.Clamp((float)(targetPeakLinear / globalPeak), 0.1f, 3.0f);
             for (int c = 0; c < channels.Length; c++)
                 SimdMatrix.ScaleAndClamp(channels[c], gain, -0.999f, 0.999f);
         }
     }
 
+    /// <summary>
+    /// Band-limited windowed-sinc resampler for matching model-native sample rates (e.g., 48k <-> 16k or 44.1k).
+    /// </summary>
+    public static float[] ResampleMono(float[] input, int srcRate, int dstRate, int? targetLength = null)
+    {
+        if (input.Length == 0)
+            return targetLength.HasValue ? new float[targetLength.Value] : Array.Empty<float>();
+
+        if (srcRate == dstRate && (!targetLength.HasValue || targetLength.Value == input.Length))
+            return (float[])input.Clone();
+
+        double ratio = (double)dstRate / srcRate;
+        int outLen = targetLength ?? Math.Max(1, (int)Math.Round(input.Length * ratio));
+        float[] output = new float[outLen];
+
+        const int halfWidth = 16;
+        double cutoff = Math.Min(1.0, ratio) * 0.95;
+        double filterRadius = halfWidth / Math.Min(1.0, ratio);
+
+        Action<int> computeSample = i =>
+        {
+            double srcPos = i / ratio;
+            int left = Math.Max(0, (int)Math.Ceiling(srcPos - filterRadius));
+            int right = Math.Min(input.Length - 1, (int)Math.Floor(srcPos + filterRadius));
+            double sum = 0.0;
+            double weightSum = 0.0;
+
+            for (int j = left; j <= right; j++)
+            {
+                double dx = srcPos - j;
+                double x = dx * cutoff;
+                double sinc = Math.Abs(x) < 1e-9 ? 1.0 : Math.Sin(Math.PI * x) / (Math.PI * x);
+                double u = dx / filterRadius;
+                double win = 0.5 * (1.0 + Math.Cos(Math.PI * u));
+                double w = sinc * win;
+                sum += input[j] * w;
+                weightSum += w;
+            }
+
+            output[i] = weightSum > 1e-9 ? (float)(sum / weightSum) : 0f;
+        };
+
+        if (outLen >= 16384)
+            Parallel.For(0, outLen, computeSample);
+        else
+            for (int i = 0; i < outLen; i++) computeSample(i);
+
+        return output;
+    }
+
     public static float ComputeRms(float[] mono) => SimdMatrix.ComputeRms(mono);
+
+    /// <summary>
+    /// Automatically detects the natural spectral brickwall cutoff frequency (Hz) of a lossy/band-limited audio track
+    /// by scanning down from <paramref name="maxCutoffHz"/> until active energy rises above -52 dB relative to the
+    /// 300–3500 Hz baseband reference.
+    /// </summary>
+    public static float DetectSpectralCutoffHz(
+        float[] mono,
+        int sampleRate,
+        float minCutoffHz = 3500f,
+        float maxCutoffHz = 18500f)
+    {
+        if (mono.Length < 2048 || sampleRate < 16000)
+            return Math.Clamp(12000f, minCutoffHz, sampleRate * 0.45f);
+
+        const int nFft = 2048;
+        const int hop = 1024;
+        int bins = nFft / 2 + 1;
+        var stft = ComputeStft(mono, nFft, hop, centerPad: true);
+        if (stft.NumFrames <= 0)
+            return Math.Clamp(12000f, minCutoffHz, maxCutoffHz);
+
+        double[] avgPower = new double[bins];
+        int frameStep = Math.Max(1, stft.NumFrames / 128);
+        int usedFrames = 0;
+        for (int f = 0; f < stft.NumFrames; f += frameStep)
+        {
+            int row = f * bins;
+            for (int b = 0; b < bins; b++)
+            {
+                double re = stft.Real[row + b];
+                double im = stft.Imag[row + b];
+                avgPower[b] += re * re + im * im;
+            }
+            usedFrames++;
+        }
+
+        if (usedFrames == 0)
+            return Math.Clamp(12000f, minCutoffHz, maxCutoffHz);
+
+        for (int b = 0; b < bins; b++)
+            avgPower[b] /= usedFrames;
+
+        float hzPerBin = (float)sampleRate / nFft;
+        int refLo = Math.Clamp((int)(300f / hzPerBin), 1, bins - 2);
+        int refHi = Math.Clamp((int)(3500f / hzPerBin), refLo + 1, bins - 1);
+        double refSum = 0.0;
+        double refPeak = 0.0;
+        for (int b = refLo; b <= refHi; b++)
+        {
+            refSum += avgPower[b];
+            if (avgPower[b] > refPeak) refPeak = avgPower[b];
+        }
+        double refMean = refSum / Math.Max(1, refHi - refLo + 1);
+        double refPower = Math.Max(refMean, refPeak * 0.25);
+
+        if (refPower <= 1e-12)
+            return Math.Clamp(12000f, minCutoffHz, maxCutoffHz);
+
+        // -45 dB threshold relative to active baseband energy (rejects Hann window sidelobes)
+        double threshold = refPower * 3.16e-5;
+        int minBin = Math.Clamp((int)(minCutoffHz / hzPerBin), 1, bins - 1);
+        int maxBin = Math.Clamp((int)(Math.Min(maxCutoffHz, sampleRate * 0.48f) / hzPerBin), minBin, bins - 1);
+
+        int detectedBin = minBin;
+        int consecutiveAbove = 0;
+        for (int b = maxBin; b >= minBin; b--)
+        {
+            if (avgPower[b] >= threshold)
+            {
+                consecutiveAbove++;
+                if (consecutiveAbove >= 4)
+                {
+                    detectedBin = b + 3;
+                    break;
+                }
+            }
+            else
+            {
+                consecutiveAbove = 0;
+            }
+        }
+
+        return Math.Clamp(detectedBin * hzPerBin, minCutoffHz, Math.Min(maxCutoffHz, sampleRate * 0.48f));
+    }
+
+    /// <summary>
+    /// Zero-phase STFT spectral crossover patcher for Bandwidth Extension (BWE) &amp; Audio Super-Resolution models:
+    /// Preserves 100% of the untouched original baseband below the detected cutoff frequency and patches only the
+    /// AI-synthesized upper harmonics above the cutoff with per-frame boundary energy matching and an anti-screech
+    /// physical roll-off ceiling.
+    /// </summary>
+    public static float[] PatchHighFrequenciesSpectral(
+        float[] dry,
+        float[] wet,
+        int sampleRate,
+        float highFreqBlend = 1.0f,
+        float? maxModelCutoffHz = null)
+    {
+        int n = Math.Min(dry.Length, wet.Length);
+        if (n < 1024 || sampleRate < 16000)
+            return (float[])dry.Clone();
+
+        float blend = Math.Clamp(highFreqBlend, 0f, 1f);
+        if (blend <= 1e-4f)
+            return (float[])dry.Clone();
+
+        float detectedCutoff = DetectSpectralCutoffHz(dry, sampleRate, 3500f, 18500f);
+        float cutoffHz = maxModelCutoffHz.HasValue
+            ? Math.Clamp(Math.Min(detectedCutoff, maxModelCutoffHz.Value), 3500f, sampleRate * 0.45f)
+            : Math.Clamp(detectedCutoff, 3500f, sampleRate * 0.45f);
+
+        const int nFft = 2048;
+        const int hop = 512;
+        int bins = nFft / 2 + 1;
+        float hzPerBin = (float)sampleRate / nFft;
+
+        float[] drySlice = dry.Length == n ? dry : dry[..n];
+        float[] wetSlice = wet.Length == n ? wet : wet[..n];
+
+        var dryStft = ComputeStft(drySlice, nFft, hop, centerPad: true);
+        var wetStft = ComputeStft(wetSlice, nFft, hop, centerPad: true);
+        int numFrames = Math.Min(dryStft.NumFrames, wetStft.NumFrames);
+
+        float transHalfHz = Math.Min(750f, cutoffHz * 0.12f);
+        float transLoHz = Math.Max(2000f, cutoffHz - transHalfHz);
+        float transHiHz = Math.Min(sampleRate * 0.48f, cutoffHz + transHalfHz);
+
+        int anchorLoBin = Math.Clamp((int)(Math.Max(200f, cutoffHz - 4500f) / hzPerBin), 2, bins - 3);
+        int anchorHiBin = Math.Clamp((int)(cutoffHz / hzPerBin), anchorLoBin + 2, bins - 2);
+        int hfStartBin = Math.Clamp((int)(transLoHz / hzPerBin), anchorHiBin, bins - 1);
+
+        float[] outR = new float[numFrames * bins];
+        float[] outI = new float[numFrames * bins];
+        float nyquist = sampleRate * 0.5f;
+
+        Parallel.For(0, numFrames, CpuTopologyScheduler.EngineParallelOptions, f =>
+        {
+            int row = f * bins;
+
+            // Measure per-frame energy in the anchor band just below cutoff to match HF slope and block screeching
+            double dryAnchorEnergy = 0.0;
+            double wetAnchorEnergy = 0.0;
+            float dryAnchorPeak = 0f;
+            int anchorCount = Math.Max(1, anchorHiBin - anchorLoBin + 1);
+            for (int b = anchorLoBin; b <= anchorHiBin; b++)
+            {
+                float dr = dryStft.Real[row + b];
+                float di = dryStft.Imag[row + b];
+                float wr = wetStft.Real[row + b];
+                float wi = wetStft.Imag[row + b];
+                float dPow = dr * dr + di * di;
+                dryAnchorEnergy += dPow;
+                if (dPow > dryAnchorPeak) dryAnchorPeak = dPow;
+                wetAnchorEnergy += wr * wr + wi * wi;
+            }
+
+            float dryAnchorRms = MathF.Sqrt((float)(dryAnchorEnergy / anchorCount));
+            float dryAnchorPeakMag = MathF.Sqrt(dryAnchorPeak);
+            float dryAnchorRef = MathF.Max(dryAnchorRms * 1.5f, dryAnchorPeakMag * 0.55f);
+            float wetAnchorRms = MathF.Sqrt((float)(wetAnchorEnergy / anchorCount));
+
+            // Match wet HF gain to the real track's boundary energy; if wet anchor is silent, fall back to conservative 0.35x
+            float boundaryGain = (dryAnchorRms > 1e-6f && wetAnchorRms > 1e-6f)
+                ? Math.Clamp(dryAnchorRms / wetAnchorRms, 0.05f, 1.8f)
+                : (dryAnchorRef > 1e-6f ? 0.35f : 0f);
+
+            for (int b = 0; b < bins; b++)
+            {
+                float freq = b * hzPerBin;
+                float dr = dryStft.Real[row + b];
+                float di = dryStft.Imag[row + b];
+
+                if (b < hfStartBin || freq <= transLoHz)
+                {
+                    // 100% untouched original baseband
+                    outR[row + b] = dr;
+                    outI[row + b] = di;
+                    continue;
+                }
+
+                float wr = wetStft.Real[row + b];
+                float wi = wetStft.Imag[row + b];
+                if (!float.IsFinite(wr) || !float.IsFinite(wi))
+                {
+                    outR[row + b] = dr;
+                    outI[row + b] = di;
+                    continue;
+                }
+
+                // Scale synthesized HF bin by boundary gain and enforce physical roll-off ceiling (anti-screech)
+                wr *= boundaryGain;
+                wi *= boundaryGain;
+                float wMag = MathF.Sqrt(wr * wr + wi * wi);
+                float freqFrac = Math.Clamp((freq - transLoHz) / Math.Max(500f, nyquist - transLoHz), 0f, 1f);
+                float physicalCeiling = dryAnchorRef * (1.25f * MathF.Pow(1f - 0.72f * freqFrac, 1.25f) + 0.05f);
+                if (wMag > physicalCeiling && wMag > 1e-7f)
+                {
+                    float clampScale = physicalCeiling / wMag;
+                    wr *= clampScale;
+                    wi *= clampScale;
+                }
+
+                // Raised-cosine crossover weight from 0 at transLoHz to `blend` at transHiHz
+                float alpha;
+                if (freq >= transHiHz)
+                {
+                    alpha = blend;
+                }
+                else
+                {
+                    float u = (freq - transLoHz) / Math.Max(1f, transHiHz - transLoHz);
+                    alpha = blend * (0.5f * (1f - MathF.Cos(MathF.PI * u)));
+                }
+
+                // Patch synthesized high-frequency band onto the original track (preserving existing dry energy when present)
+                float dryMag = MathF.Sqrt(dr * dr + di * di);
+                float wetMag = MathF.Sqrt(wr * wr + wi * wi);
+                if (dryMag > wetMag * 1.15f)
+                {
+                    // Original track already has stronger genuine content at this bin — preserve it gently
+                    outR[row + b] = dr * (1f - 0.25f * alpha) + wr * (0.25f * alpha);
+                    outI[row + b] = di * (1f - 0.25f * alpha) + wi * (0.25f * alpha);
+                }
+                else
+                {
+                    outR[row + b] = dr * (1f - alpha) + wr * alpha;
+                    outI[row + b] = di * (1f - alpha) + wi * alpha;
+                }
+            }
+        });
+
+        float[] patched = ComputeIstft(outR, outI, numFrames, nFft, hop, n, centerPad: true);
+        for (int i = 0; i < patched.Length; i++)
+        {
+            if (!float.IsFinite(patched[i]))
+                patched[i] = drySlice[i];
+            else
+                patched[i] = Math.Clamp(patched[i], -1.0f, 1.0f);
+        }
+        return patched;
+    }
 
     /// <summary>
     /// Mixes channels down to a single mono signal average.

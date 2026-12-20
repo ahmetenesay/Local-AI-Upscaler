@@ -19,7 +19,7 @@ public sealed class ProcessingProgressTracker
     private readonly Stopwatch _sw = new();
     private ProcessingTaskKind _kind;
     private ModelItem? _model;
-    private string _backend = "DirectML";
+    private string _backend = "TensorRT";
     private int _totalUnits = 1;
     private int _subUnitsPerUnit = 1;
     private int _interpMultiplier = 2;
@@ -57,6 +57,8 @@ public sealed class ProcessingProgressTracker
     public static double GetBackendFactor(string backend) => backend switch
     {
         "OpenVINO" => 1.25,
+        "ROCm" => 0.85,
+        "QNN" => 1.1,
         "CPU" => 4.50,
         _ => 1.0 // DirectML
     };

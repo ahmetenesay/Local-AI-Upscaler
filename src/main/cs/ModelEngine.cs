@@ -36,6 +36,7 @@ public static class ModelCatalog
         "🧱 Blok / Piksel Oyunları (Minecraft vb.) & Retro",
         "🎮 3D Oyunlar, Render & CGI Videoları",
         "🧹 Restorasyon, Gürültü & JPEG Temizleme",
+        "✂️ Arka Plan Temizleme & Alpha Matting",
         "🎬 Frame Interpolation (Akıcı FPS)",
         "🎵 Bant Genişliği & 48 kHz Frekans Sentezi",
         "🎙️ Ses Restorasyonu & Yeniden Sentez",
@@ -61,6 +62,17 @@ public static class ModelCatalog
 
     public static bool IsAudioModel(ModelItem? item) =>
         item != null && item.ModelType.StartsWith("Audio", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsRestorationOrMattingModel(ModelItem? item) =>
+        item != null && (
+            string.Equals(item.ModelType, "Matting", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(item.Category, "✂️ Arka Plan Temizleme & Alpha Matting", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(item.Category, "🧹 Restorasyon, Gürültü & JPEG Temizleme", StringComparison.OrdinalIgnoreCase));
+
+    public static bool IsFrameInterpolationModel(ModelItem? item) =>
+        item != null && (
+            string.Equals(item.ModelType, "Frame Interpolate", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(item.Category, "🎬 Frame Interpolation (Akıcı FPS)", StringComparison.OrdinalIgnoreCase));
 
     public static bool IsAudioModelFile(string filePath)
     {
@@ -125,6 +137,24 @@ public static class ModelCatalog
         if (IsHiddenCompanionModel(filename))
             return new ModelItem($"{fn} (Boru Hattı Alt Modülü)", fullPath, "Audio Companion", "🎙️ Ses Restorasyonu & Yeniden Sentez", "48 kHz",
                 "Üst seviye ses boru hattının yardımcı aşama dosyası.", "Audio Stage", "🔧 Alt Modül");
+
+        // 0.5. Arka Plan Temizleme & Alpha Matting (BiRefNet, RMBG, MODNet, IS-Net)
+        if (lower.Contains("birefnet") || lower.Contains("rmbg") || lower.Contains("modnet") || lower.Contains("isnet") || lower.Contains("u2net"))
+        {
+            string label = lower.Contains("birefnet")
+                ? (lower.Contains("matting") ? "BiRefNet Matting • Hassas Kenar & Arka Plan" : "BiRefNet • Yüksek Hassasiyetli Kesim")
+                : (lower.Contains("rmbg") ? "BRIA RMBG • Arka Plan Kaldırma" : $"{fn} • Alpha Matting");
+            string arch = lower.Contains("birefnet") ? "BiRefNet 1024" : (lower.Contains("rmbg") ? "RMBG-2.0" : "Matting ONNX");
+            return new ModelItem(
+                label,
+                fullPath,
+                "Matting",
+                "✂️ Arka Plan Temizleme & Alpha Matting",
+                "1x",
+                "Arka planı ve kenar halelerini (magenta/lacivert) Foreground Color Estimation ile temizleyip pürüzsüz alpha üretir.",
+                arch,
+                "✂️ Matting");
+        }
 
         // 1. Frame Interpolation (RIFE - 4 model)
         if (lower.Contains("rife"))
@@ -250,9 +280,12 @@ public static class ModelCatalog
             return new ModelItem("Nomos2 HQ MOSR • Ultra Kompakt Detay", fullPath, "Upscale", "🌿 Doğal Yaşam, Fotoğraf & Gerçek Dünya", "4x",
                 "Kompakt MOSR mimarisi ile az bellek tüketerek ultra yüksek keskinlikte fotoğraf üretir.", "MOSR", "💎 Kompakt HQ");
 
+        if (lower.Contains("schat-lp") || lower.Contains("schat_lp") || (lower.Contains("schat") && lower.Contains("fp32")))
+            return new ModelItem("Nomos8k SCHAT-LP (FP32) • Başyapıt Fotoğraf & Portre", fullPath, "Upscale", "🌿 Doğal Yaşam, Fotoğraf & Gerçek Dünya", "4x",
+                "FP32 hassasiyetli HAT-Large hibrit dikkat transformatörü; TensorRT/CUDA/OpenVINO/CPU üzerinde sıfır NaN taşmasıyla en üst seviye cilt, saç ve doku kalitesi.", "HAT-Large FP32", "👑 FP32 Ultra");
         if (lower.Contains("nomos8kschat") || lower.Contains("schat"))
-            return new ModelItem("Nomos8k SCHAT-L • Başyapıt Fotoğraf & Portre", fullPath, "Upscale", "🌿 Doğal Yaşam, Fotoğraf & Gerçek Dünya", "4x",
-                "Cilt, saç, kumaş ve doğa dokularında en üst seviye hibrit dikkat transformatörü.", "HAT-Large", "👑 En Yüksek Kalite");
+            return new ModelItem("Nomos8k SCHAT-L (FP16) • Başyapıt Fotoğraf & Portre", fullPath, "Upscale", "🌿 Doğal Yaşam, Fotoğraf & Gerçek Dünya", "4x",
+                "FP16 dikkat transformatörü (NaN taşması/siyah çıktı riski nedeniyle SCHAT-LP FP32 sürümü önerilir).", "HAT-Large FP16", "⚠️ NaN Riski");
         if (lower.Contains("nomos8kdat") || lower.Contains("dat"))
             return new ModelItem("Nomos8k DAT • Ultra Mikro Doku & Manzara", fullPath, "Upscale", "🌿 Doğal Yaşam, Fotoğraf & Gerçek Dünya", "4x",
                 "Çift eksenli dikkat mimarisiyle gerçek dünya fotoğraflarında olağanüstü keskinlik.", "DAT", "💎 Ultra Detay");
@@ -278,9 +311,9 @@ public static class ModelCatalog
         if (lower.Contains("rt_ldr"))
         {
             bool isSmall = lower.Contains("small");
-            return new ModelItem(isSmall ? "RT-LDR Hızlı • Anlık Işık & Tonlama" : "RT-LDR Tam • Canlı Dinamik Aydınlatma", fullPath, "Upscale", "🌿 Doğal Yaşam, Fotoğraf & Gerçek Dünya", "1x",
-                isSmall ? "Karanlık karelerde ultra hafif gerçek zamanlı dinamik aralık ve ton iyileştirme." : "Karanlık ve düşük kontrastlı fotoğraflara derin aydınlık ve zengin HDR ton katar.",
-                isSmall ? "RT-LDR Small" : "RT-LDR", isSmall ? "⚡ Anlık" : "☀️ HDR Ton");
+            return new ModelItem(isSmall ? "OIDN RT-LDR Small • Hızlı Ray-Trace Denoise" : "OIDN RT-LDR • Yüksek Kalite Ray-Trace Denoise", fullPath, "Upscale", "🧹 Restorasyon, Gürültü & JPEG Temizleme", "1x",
+                isSmall ? "Intel OIDN mimarili ultra hafif 1x gürültü ve gren temizleme ağı." : "Intel OIDN mimarili 1x ışın izleme (ray-trace) ve yüksek kaliteli gürültü temizleme.",
+                isSmall ? "OIDN Small" : "OIDN RT-LDR", isSmall ? "⚡ Hızlı" : "🧹 Denoise");
         }
 
         // Fallback (Custom / External models)
@@ -294,6 +327,7 @@ public enum ModelTaskKind
     Upscale,
     Restore,
     FrameInterpolation,
+    AlphaMatting,
     AudioSynthesis,
     AudioRestoration
 }
@@ -321,6 +355,8 @@ public sealed record ModelTensorSpec
     public bool NormalizeSigned { get; init; } = false; // false: [0,1], true: [-1,1]
     public bool SwapRB { get; init; } = false;          // false: RGB, true: BGR
     public bool ChannelLast { get; init; } = false;     // false: NCHW, true: NHWC
+    public bool SupportsDynamicBatch { get; init; } = false;
+    public long ModelFileSizeMb { get; init; } = 0;
 }
 
 /// <summary>
@@ -339,10 +375,16 @@ public static class ModelEngine
         ModelTensorSpec spec,
         bool isVideo = false,
         bool tileProcessingEnabled = true,
-        long? availableDedicatedVramMb = null)
+        long? availableDedicatedVramMb = null,
+        bool isTensorRt = false)
     {
         if (spec.FixedWidth.HasValue && spec.FixedHeight.HasValue)
-            return (spec.FixedWidth.Value, 0);
+        {
+            int fw = spec.FixedWidth.Value;
+            int padFixed = fw >= 64 ? 8 : (fw >= 32 ? 4 : 0);
+            int coreTile = Math.Max(16, fw - 2 * padFixed);
+            return (coreTile, padFixed);
+        }
 
         string lower = spec.ModelName.ToLowerInvariant();
         bool isUltraHeavy = lower.Contains("schat") || lower.Contains("swinir-l") || lower.Contains("hat");
@@ -358,24 +400,43 @@ public static class ModelEngine
         if (devType == DeviceEnumerator.DeviceType.dGPU)
         {
             // STRICT RULE: Shared system RAM (SharedSystemMemoryMb) is never counted on dGPU.
-            // Since DXGI Budget already subtracts driver-reserved space, a 256 MB live safety margin is sufficient;
-            // FP16 models use ~2x less intermediate tensor memory, allowing a higher tile ceiling.
-            long usableVramMb = availableDedicatedVramMb.HasValue
-                ? Math.Max(0, availableDedicatedVramMb.Value - 256)
+            // Universal hardware-agnostic VRAM formula: scales naturally from 4 GB to 48 GB GPUs (NVIDIA / AMD / Intel)
+            // using live DXGI dedicated budget, model weight footprint, precision (FP16 vs FP32), and architecture cost.
+            long freeDedicatedMb = availableDedicatedVramMb.HasValue
+                ? Math.Max(0, availableDedicatedVramMb.Value)
                 : Math.Max(0, vramMb - 1024);
 
+            // Reserve model weights + runtime workspace overhead (at least 384 MB) and stay within 80% of live dedicated VRAM
+            // so Windows WDDM never spills into Shared System RAM.
+            double weightsReserveMb = Math.Max(384.0, spec.ModelFileSizeMb * 2.2);
+            double usableVramMb = Math.Max(256.0, freeDedicatedMb * 0.80 - weightsReserveMb);
+
             bool fp16 = spec.UseFloat16;
-            int minTensor = isUltraHeavy ? 128 : isHeavy ? 160 : 192;
-            int maxTensor = isUltraHeavy
-                ? (fp16 ? 432 : 352)
+            // Empirical activation peak (MB) for a 256x256 input tensor per architecture class:
+            // Attention (HAT-Large / SCHAT / SwinIR-L) scales quadratically O(N^2),
+            // Hybrid/Medium (DAT / SwinIR-M / SCUNet) moderately, CNN (ESRGAN / SPAN / MOSR) linearly.
+            double archCostAt256Mb = isUltraHeavy
+                ? (fp16 ? 6800.0 : 8800.0) // HAT-Large/SCHAT attention + TRT/CUDA workspaces don't halve linearly in FP16
                 : isHeavy
-                    ? (fp16 ? 576 : 512)
-                    : (fp16 ? 896 : 704);
+                    ? (fp16 ? 2100.0 : 3200.0)
+                    : (fp16 ? 550.0 : 900.0);
 
-            double ratio = Math.Clamp((usableVramMb - 1500.0) / 9000.0, 0.0, 1.0);
-            int targetTensor = (int)Math.Round(minTensor + (maxTensor - minTensor) * ratio);
+            // TensorRT fuses layers and reuses activation buffers aggressively (~35-45% lower peak VRAM)
+            if (isTensorRt)
+                archCostAt256Mb *= 0.62;
 
-            pad = usableVramMb >= 5000 ? 24 : (usableVramMb >= 2500 ? 16 : 12);
+            int minTensor = isUltraHeavy ? 128 : isHeavy ? 192 : 256;
+            int maxTensor = isUltraHeavy
+                ? (fp16 ? 512 : 384)
+                : isHeavy
+                    ? (fp16 ? 768 : 512)
+                    : (fp16 ? 1280 : 1024);
+
+            // Activation area scales as (tensor / 256)^2 => tensor = 256 * sqrt(usableVram / archCostAt256)
+            int targetTensor = (int)Math.Round(256.0 * Math.Sqrt(usableVramMb / archCostAt256Mb));
+            targetTensor = Math.Clamp(targetTensor, minTensor, maxTensor);
+
+            pad = usableVramMb >= 4000 ? 24 : (usableVramMb >= 1800 ? 16 : 12);
             rawTile = Math.Max(minTensor - 2 * pad, targetTensor - 2 * pad);
         }
         else if (devType == DeviceEnumerator.DeviceType.iGPU)
@@ -415,7 +476,15 @@ public static class ModelEngine
         string lower = fn.ToLowerInvariant();
 
         // 1. Base architectural parameters by model family (scale, alignment, channels)
-        var spec = ResolveByModelName(fn, lower);
+        long modelFileSizeMb = 0;
+        try
+        {
+            if (File.Exists(modelPath))
+                modelFileSizeMb = new FileInfo(modelPath).Length / (1024L * 1024L);
+        }
+        catch { }
+
+        var spec = ResolveByModelName(fn, lower) with { ModelFileSizeMb = modelFileSizeMb };
 
         // 2. If a live ONNX session exists, verify actual tensor names, data type (FP16/FP32), and channel count
         if (session != null && session.InputMetadata.Count > 0 && session.OutputMetadata.Count > 0)
@@ -466,8 +535,18 @@ public static class ModelEngine
             if (secondIn != null && string.Equals(secondIn, timestepIn, StringComparison.OrdinalIgnoreCase))
                 secondIn = inputKeys.FirstOrDefault(k => k != inputKeys[0] && k != timestepIn);
 
+            ModelTaskKind resolvedTask = spec.TaskKind;
+            int resolvedScale = spec.ScaleFactor;
+            if (resolvedTask == ModelTaskKind.Upscale && inChannels == 3 && outChannels == 1)
+            {
+                resolvedTask = ModelTaskKind.AlphaMatting;
+                resolvedScale = 1;
+            }
+
             spec = spec with
             {
+                TaskKind = resolvedTask,
+                ScaleFactor = resolvedScale,
                 InputName = inputKeys[0],
                 SecondInputName = secondIn,
                 TimestepInputName = timestepIn,
@@ -477,12 +556,13 @@ public static class ModelEngine
                 FixedWidth = fixedW,
                 FixedHeight = fixedH,
                 UseFloat16 = isFp16,
-                ChannelLast = nhwc
+                ChannelLast = nhwc,
+                SupportsDynamicBatch = inDims.Length == 4 && inDims[0] <= 0
             };
         }
 
         AppLogger.Info(
-            "ModenEngine [{0}]: Giriş='{1}' ({2}ch, {3}, Align={4}), Çıkış='{5}' ({6}ch, {7}x)",
+            "ModelEngine [{0}]: Giriş='{1}' ({2}ch, {3}, Align={4}), Çıkış='{5}' ({6}ch, {7}x)",
             spec.ModelName,
             spec.InputName,
             spec.InputChannels,
@@ -511,6 +591,22 @@ public static class ModelEngine
                 TileAlign = 1,
                 InputChannels = 1,
                 OutputChannels = 1
+            };
+        }
+
+        // BiRefNet / RMBG / Alpha Matting models (fixed 1024x1024 NCHW -> 1ch sigmoid matte)
+        if (lower.Contains("birefnet") || lower.Contains("rmbg") || lower.Contains("modnet") || lower.Contains("isnet") || lower.Contains("u2net"))
+        {
+            return new ModelTensorSpec
+            {
+                ModelName = fn,
+                TaskKind = ModelTaskKind.AlphaMatting,
+                ScaleFactor = 1,
+                TileAlign = 1,
+                InputChannels = 3,
+                OutputChannels = 1,
+                FixedWidth = 1024,
+                FixedHeight = 1024
             };
         }
 
@@ -678,18 +774,19 @@ public static class ModelEngine
             };
         }
 
-        // DAT / DAT2 / SCHAT / HAT / UltraSharp / Nomos / MOSR (ESRGAN/DAT family)
+        // DAT / DAT2 (split_size=[8,32] -> TileAlign=32) & SCHAT / HAT (window_size=16 -> TileAlign=16)
         if (lower.Contains("dat") || lower.Contains("schat") || lower.Contains("hat"))
         {
+            bool isDat = lower.Contains("dat") && !lower.Contains("schat") && !lower.Contains("hat");
             return new ModelTensorSpec
             {
                 ModelName = fn,
                 TaskKind = ModelTaskKind.Upscale,
                 ScaleFactor = 4,
-                TileAlign = 16,
+                TileAlign = isDat ? 32 : 16,
                 InputChannels = 3,
                 OutputChannels = 3,
-                UseFloat16 = lower.Contains("schat")
+                UseFloat16 = lower.Contains("schat") && !lower.Contains("schat-lp") && !lower.Contains("schat_lp") && !lower.Contains("fp32")
             };
         }
 
@@ -1301,7 +1398,17 @@ public static class ModelEngine
     /// This prevents black halos/edge artifacts on UV textures and transparent PNGs.
     /// </summary>
     public static bool TryPrepareAlphaSafe(Bitmap source, out Bitmap rgbPrepared, out Bitmap? alphaMask, int bleedPasses = 8)
+        => TryPrepareAlphaSafe(source, out rgbPrepared, out alphaMask, out _, bleedPasses, alphaCutoutMode: 0);
+
+    public static bool TryPrepareAlphaSafe(
+        Bitmap source,
+        out Bitmap rgbPrepared,
+        out Bitmap? alphaMask,
+        out bool useCutoutBinary,
+        int bleedPasses = 8,
+        int alphaCutoutMode = 1)
     {
+        useCutoutBinary = false;
         if (!Image.IsAlphaPixelFormat(source.PixelFormat))
         {
             rgbPrepared = source;
@@ -1319,6 +1426,9 @@ public static class ModelEngine
         byte[] aArr = new byte[count];
         bool[] opaque = new bool[count];
         bool hasTransparency = false;
+        bool hasSemiTransparent = false;
+        int solidCoreCount = 0;
+        int midOpaqueCount = 0;
 
         using (var argb = source.PixelFormat == PixelFormat.Format32bppArgb
             ? (Bitmap)source.Clone()
@@ -1347,6 +1457,9 @@ public static class ModelEngine
                             rArr[idx] = r;
                             aArr[idx] = a;
                             if (a < 255) hasTransparency = true;
+                            if (a > 0 && a < 255) hasSemiTransparent = true;
+                            if (a >= 224) solidCoreCount++;
+                            if (a >= 128) midOpaqueCount++;
                             opaque[idx] = a > 0;
                         }
                     }
@@ -1365,18 +1478,32 @@ public static class ModelEngine
             return false;
         }
 
+        useCutoutBinary = alphaCutoutMode == 2 || (alphaCutoutMode == 1 && !hasSemiTransparent);
+
+        // In Cutout mode, overwrite dirty semi-transparent fringe RGB (< 224) with clean solid interior colors
+        // before AI upscaling so white/black/neon edge crust never appears even if the source had dirty fringe pixels.
+        if (useCutoutBinary)
+        {
+            byte donorThreshold = solidCoreCount > 0 ? (byte)224 : (midOpaqueCount > 0 ? (byte)128 : (byte)1);
+            for (int i = 0; i < count; i++)
+                opaque[i] = aArr[i] >= donorThreshold;
+        }
+
+        int effectiveBleedPasses = useCutoutBinary ? Math.Max(bleedPasses, 16) : Math.Max(bleedPasses, 8);
+
         // Multi-pass edge color bleeding
         bool[] nextOpaque = (bool[])opaque.Clone();
         byte[] nextR = (byte[])rArr.Clone();
         byte[] nextG = (byte[])gArr.Clone();
         byte[] nextB = (byte[])bArr.Clone();
 
-        for (int pass = 0; pass < bleedPasses; pass++)
+        for (int pass = 0; pass < effectiveBleedPasses; pass++)
         {
-            bool changed = false;
-            for (int y = 0; y < h; y++)
+            int changedFlag = 0;
+            Parallel.For(0, h, y =>
             {
                 int rowOffset = y * w;
+                bool localChanged = false;
                 for (int x = 0; x < w; x++)
                 {
                     int idx = rowOffset + x;
@@ -1409,12 +1536,13 @@ public static class ModelEngine
                         nextG[idx] = (byte)(sumG / nCount);
                         nextB[idx] = (byte)(sumB / nCount);
                         nextOpaque[idx] = true;
-                        changed = true;
+                        localChanged = true;
                     }
                 }
-            }
+                if (localChanged) System.Threading.Interlocked.Exchange(ref changedFlag, 1);
+            });
 
-            if (!changed) break;
+            if (changedFlag == 0) break;
             Array.Copy(nextR, rArr, count);
             Array.Copy(nextG, gArr, count);
             Array.Copy(nextB, bArr, count);
@@ -1466,7 +1594,13 @@ public static class ModelEngine
     /// Merges the upscaled RGB output and target-sized AI Alpha output pixel by pixel into 32-bit ARGB.
     /// Each pixel's alpha channel is written directly to the new RGBA buffer (no compositing onto an opaque background).
     /// </summary>
-    public static Bitmap ComposeAlphaResult(Bitmap upscaledRgb, Bitmap upscaledAlpha, int targetWidth, int targetHeight)
+    public static Bitmap ComposeAlphaResult(
+        Bitmap upscaledRgb,
+        Bitmap upscaledAlpha,
+        int targetWidth,
+        int targetHeight,
+        Bitmap? originalAlphaMask = null,
+        bool cutoutBinary = false)
     {
         Bitmap? resizedAlpha = null;
         Bitmap alphaSource = upscaledAlpha;
@@ -1475,7 +1609,14 @@ public static class ModelEngine
             resizedAlpha = new Bitmap(targetWidth, targetHeight, PixelFormat.Format24bppRgb);
             using var g = Graphics.FromImage(resizedAlpha);
             HalloweenTheme.ConfigureHighQualityGraphics(g, highQualitySampling: true);
-            g.DrawImage(upscaledAlpha, new Rectangle(0, 0, targetWidth, targetHeight));
+            using var wrapAttr = new ImageAttributes();
+            wrapAttr.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
+            g.DrawImage(
+                upscaledAlpha,
+                new Rectangle(0, 0, targetWidth, targetHeight),
+                0, 0, upscaledAlpha.Width, upscaledAlpha.Height,
+                GraphicsUnit.Pixel,
+                wrapAttr);
             alphaSource = resizedAlpha;
         }
 
@@ -1483,28 +1624,231 @@ public static class ModelEngine
         BitmapData rgbData = upscaledRgb.LockBits(new Rectangle(0, 0, targetWidth, targetHeight), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
         BitmapData aData = alphaSource.LockBits(new Rectangle(0, 0, targetWidth, targetHeight), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
         BitmapData outData = result.LockBits(new Rectangle(0, 0, targetWidth, targetHeight), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        BitmapData? origData = originalAlphaMask != null
+            ? originalAlphaMask.LockBits(new Rectangle(0, 0, originalAlphaMask.Width, originalAlphaMask.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb)
+            : null;
 
         try
         {
-            unsafe
+            int origW = originalAlphaMask?.Width ?? 0;
+            int origH = originalAlphaMask?.Height ?? 0;
+            float scaleX = origW > 0 ? (float)origW / targetWidth : 1f;
+            float scaleY = origH > 0 ? (float)origH / targetHeight : 1f;
+
+            if (cutoutBinary)
             {
-                byte* rgbPtr = (byte*)rgbData.Scan0;
-                byte* aPtr = (byte*)aData.Scan0;
-                byte* outPtr = (byte*)outData.Scan0;
-
-                for (int y = 0; y < targetHeight; y++)
+                // Cutout / Binary Alpha Engine (Minecraft & Sprite-ready):
+                // 1) Extracts a razor-sharp 50% iso-contour (>= 128) from the smooth high-res alpha field
+                //    so curved/diagonal edges stay silk-smooth at full upscaled resolution without stair-stepping.
+                // 2) Runs a 1-pixel morphological despeckle/pinhole cleanup to erase detached stray pixels.
+                // 3) Outputs strictly Alpha == 0 (with zeroed RGB) or Alpha == 255 (with bleed-clean RGB).
+                byte[] rawBin = new byte[targetWidth * targetHeight];
+                unsafe
                 {
-                    byte* rgbRow = rgbPtr + y * rgbData.Stride;
-                    byte* aRow = aPtr + y * aData.Stride;
-                    byte* outRow = outPtr + y * outData.Stride;
+                    byte* aPtr = (byte*)aData.Scan0;
+                    byte* origPtr = origData != null ? (byte*)origData.Scan0 : null;
+                    int origStride = origData?.Stride ?? 0;
 
-                    for (int x = 0; x < targetWidth; x++)
+                    for (int y = 0; y < targetHeight; y++)
                     {
-                        byte alpha = (byte)((aRow[x * 3] + aRow[x * 3 + 1] + aRow[x * 3 + 2]) / 3);
-                        outRow[x * 4] = rgbRow[x * 3];         // B
-                        outRow[x * 4 + 1] = rgbRow[x * 3 + 1]; // G
-                        outRow[x * 4 + 2] = rgbRow[x * 3 + 2]; // R
-                        outRow[x * 4 + 3] = alpha;             // A (true transparency channel)
+                        byte* aRow = aPtr + y * aData.Stride;
+                        int rowOffset = y * targetWidth;
+
+                        byte* origRow0 = null;
+                        byte* origRow1 = null;
+                        if (origPtr != null)
+                        {
+                            float fy = (y + 0.5f) * scaleY - 0.5f;
+                            int oy0 = Math.Clamp((int)MathF.Floor(fy), 0, origH - 1);
+                            int oy1 = Math.Clamp(oy0 + 1, 0, origH - 1);
+                            origRow0 = origPtr + oy0 * origStride;
+                            origRow1 = origPtr + oy1 * origStride;
+                        }
+
+                        for (int x = 0; x < targetWidth; x++)
+                        {
+                            byte alpha = (byte)((aRow[x * 3] + aRow[x * 3 + 1] + aRow[x * 3 + 2]) / 3);
+                            if (alpha < 128)
+                                continue;
+
+                            if (origPtr != null)
+                            {
+                                float fx = (x + 0.5f) * scaleX - 0.5f;
+                                int ox0 = Math.Clamp((int)MathF.Floor(fx), 0, origW - 1);
+                                int ox1 = Math.Clamp(ox0 + 1, 0, origW - 1);
+                                byte maxOrig = Math.Max(
+                                    Math.Max(origRow0![ox0 * 3], origRow0![ox1 * 3]),
+                                    Math.Max(origRow1![ox0 * 3], origRow1![ox1 * 3]));
+                                if (maxOrig == 0)
+                                    continue;
+                            }
+
+                            rawBin[rowOffset + x] = 255;
+                        }
+                    }
+                }
+
+                // 1-pixel morphological despeckle + pinhole fill
+                byte[] cleanBin = (byte[])rawBin.Clone();
+                if (targetWidth >= 3 && targetHeight >= 3)
+                {
+                    Parallel.For(1, targetHeight - 1, y =>
+                    {
+                        int row = y * targetWidth;
+                        int up = row - targetWidth;
+                        int dn = row + targetWidth;
+                        for (int x = 1; x < targetWidth - 1; x++)
+                        {
+                            int idx = row + x;
+                            int n4 = (rawBin[up + x] != 0 ? 1 : 0)
+                                   + (rawBin[dn + x] != 0 ? 1 : 0)
+                                   + (rawBin[idx - 1] != 0 ? 1 : 0)
+                                   + (rawBin[idx + 1] != 0 ? 1 : 0);
+                            int nDiag = (rawBin[up + x - 1] != 0 ? 1 : 0)
+                                      + (rawBin[up + x + 1] != 0 ? 1 : 0)
+                                      + (rawBin[dn + x - 1] != 0 ? 1 : 0)
+                                      + (rawBin[dn + x + 1] != 0 ? 1 : 0);
+                            int n8 = n4 + nDiag;
+
+                            if (rawBin[idx] != 0)
+                            {
+                                if (n4 == 0 || n8 <= 1)
+                                    cleanBin[idx] = 0;
+                            }
+                            else
+                            {
+                                if (n4 == 4 && n8 >= 7)
+                                    cleanBin[idx] = 255;
+                            }
+                        }
+                    });
+                }
+
+                unsafe
+                {
+                    byte* rgbPtr = (byte*)rgbData.Scan0;
+                    byte* outPtr = (byte*)outData.Scan0;
+                    for (int y = 0; y < targetHeight; y++)
+                    {
+                        byte* rgbRow = rgbPtr + y * rgbData.Stride;
+                        byte* outRow = outPtr + y * outData.Stride;
+                        int rowOffset = y * targetWidth;
+                        for (int x = 0; x < targetWidth; x++)
+                        {
+                            if (cleanBin[rowOffset + x] == 0)
+                            {
+                                outRow[x * 4] = 0;
+                                outRow[x * 4 + 1] = 0;
+                                outRow[x * 4 + 2] = 0;
+                                outRow[x * 4 + 3] = 0;
+                            }
+                            else
+                            {
+                                outRow[x * 4] = rgbRow[x * 3];
+                                outRow[x * 4 + 1] = rgbRow[x * 3 + 1];
+                                outRow[x * 4 + 2] = rgbRow[x * 3 + 2];
+                                outRow[x * 4 + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                unsafe
+                {
+                    byte* rgbPtr = (byte*)rgbData.Scan0;
+                    byte* aPtr = (byte*)aData.Scan0;
+                    byte* outPtr = (byte*)outData.Scan0;
+                    byte* origPtr = origData != null ? (byte*)origData.Scan0 : null;
+                    int origStride = origData?.Stride ?? 0;
+
+                    for (int y = 0; y < targetHeight; y++)
+                    {
+                        byte* rgbRow = rgbPtr + y * rgbData.Stride;
+                        byte* aRow = aPtr + y * aData.Stride;
+                        byte* outRow = outPtr + y * outData.Stride;
+
+                        int oy0 = 0, oy1 = 0, srcY = 0;
+                        float wy = 0f;
+                        byte* origRow0 = null;
+                        byte* origRow1 = null;
+                        byte* origCenterRow = null;
+                        if (origPtr != null)
+                        {
+                            srcY = Math.Clamp((int)(y * scaleY), 0, origH - 1);
+                            origCenterRow = origPtr + srcY * origStride;
+
+                            float fy = (y + 0.5f) * scaleY - 0.5f;
+                            float fyFloor = MathF.Floor(fy);
+                            oy0 = Math.Clamp((int)fyFloor, 0, origH - 1);
+                            oy1 = Math.Clamp(oy0 + 1, 0, origH - 1);
+                            wy = Math.Clamp(fy - fyFloor, 0f, 1f);
+                            origRow0 = origPtr + oy0 * origStride;
+                            origRow1 = origPtr + oy1 * origStride;
+                        }
+
+                        for (int x = 0; x < targetWidth; x++)
+                        {
+                            byte alpha = (byte)((aRow[x * 3] + aRow[x * 3 + 1] + aRow[x * 3 + 2]) / 3);
+
+                            // Alpha == 0 Void Protection Engine:
+                            // Strictly protects pixels whose original source pixel had Alpha == 0.
+                            // Never touches pixels inside real opaque or semi-transparent areas (origCenter > 0).
+                            if (origPtr != null)
+                            {
+                                int srcX = Math.Clamp((int)(x * scaleX), 0, origW - 1);
+                                byte origCenter = origCenterRow![srcX * 3];
+
+                                if (origCenter == 0)
+                                {
+                                    float fx = (x + 0.5f) * scaleX - 0.5f;
+                                    float fxFloor = MathF.Floor(fx);
+                                    int ox0 = Math.Clamp((int)fxFloor, 0, origW - 1);
+                                    int ox1 = Math.Clamp(ox0 + 1, 0, origW - 1);
+                                    float wx = Math.Clamp(fx - fxFloor, 0f, 1f);
+
+                                    byte a00 = origRow0![ox0 * 3];
+                                    byte a10 = origRow0![ox1 * 3];
+                                    byte a01 = origRow1![ox0 * 3];
+                                    byte a11 = origRow1![ox1 * 3];
+
+                                    byte maxOrig = Math.Max(Math.Max(a00, a10), Math.Max(a01, a11));
+                                    if (maxOrig == 0)
+                                    {
+                                        outRow[x * 4] = 0;
+                                        outRow[x * 4 + 1] = 0;
+                                        outRow[x * 4 + 2] = 0;
+                                        outRow[x * 4 + 3] = 0;
+                                        continue;
+                                    }
+
+                                    // Inside an original Alpha == 0 pixel adjacent to an edge:
+                                    // Erase all faint ringing/ghost halos (< 32 or bilinear coverage < 16) cleanly,
+                                    // and softly remap remaining genuine sub-pixel anti-aliasing so edges stay smooth (no blocky stair-steps).
+                                    float top = a00 + (a10 - a00) * wx;
+                                    float bot = a01 + (a11 - a01) * wx;
+                                    float origBilinear = top + (bot - top) * wy;
+
+                                    if (alpha < 32 || origBilinear < 16f)
+                                    {
+                                        outRow[x * 4] = 0;
+                                        outRow[x * 4 + 1] = 0;
+                                        outRow[x * 4 + 2] = 0;
+                                        outRow[x * 4 + 3] = 0;
+                                        continue;
+                                    }
+
+                                    int remapped = ((alpha - 32) * 255) / 223;
+                                    alpha = (byte)Math.Clamp(remapped, 0, maxOrig);
+                                }
+                            }
+
+                            outRow[x * 4] = rgbRow[x * 3];         // B
+                            outRow[x * 4 + 1] = rgbRow[x * 3 + 1]; // G
+                            outRow[x * 4 + 2] = rgbRow[x * 3 + 2]; // R
+                            outRow[x * 4 + 3] = alpha;             // A (true transparency channel)
+                        }
                     }
                 }
             }
@@ -1514,6 +1858,8 @@ public static class ModelEngine
             upscaledRgb.UnlockBits(rgbData);
             alphaSource.UnlockBits(aData);
             result.UnlockBits(outData);
+            if (origData != null && originalAlphaMask != null)
+                originalAlphaMask.UnlockBits(origData);
             resizedAlpha?.Dispose();
         }
 
@@ -1573,14 +1919,16 @@ public static class ModelEngine
         rentedFp32 = null;
         rentedFp16 = null;
 
+        bool useParallel = hw >= 65_536;
         if (spec.UseFloat16)
         {
             rentedFp16 = System.Buffers.ArrayPool<Float16>.Shared.Rent(elemCount);
             var backing = rentedFp16;
-            Parallel.For(0, alignedH, CpuTopologyScheduler.EngineParallelOptions, y =>
+            Action<int> fillRow = y =>
             {
                 int sy = Math.Clamp(padStartY + Math.Min(y, cropH - 1), 0, imgHeight - 1);
                 int srcRowBase = sy * imgWidth * 4;
+                int rowIdxBase = y * alignedW;
                 for (int x = 0; x < alignedW; x++)
                 {
                     int sx = Math.Clamp(padStartX + Math.Min(x, cropW - 1), 0, imgWidth - 1);
@@ -1594,24 +1942,36 @@ public static class ModelEngine
                     if (ch == 1)
                     {
                         float gray = 0.299f * r + 0.587f * g + 0.114f * b;
-                        backing[y * alignedW + x] = (Float16)gray;
+                        backing[rowIdxBase + x] = (Float16)gray;
                     }
                     else if (chLast)
                     {
-                        int dp = (y * alignedW + x) * ch;
-                        backing[dp] = (Float16)r;
-                        backing[dp + 1] = (Float16)g;
-                        backing[dp + 2] = (Float16)b;
+                        int dp = (rowIdxBase + x) * ch;
+                        Float16 hr = (Float16)r, hg = (Float16)g, hb = (Float16)b;
+                        for (int c = 0; c < ch; c++)
+                        {
+                            int mod = c % 3;
+                            backing[dp + c] = (ch == 7 && c == 6) ? (Float16)0.5f : (mod == 0 ? hr : mod == 1 ? hg : hb);
+                        }
                     }
                     else
                     {
-                        int idx = y * alignedW + x;
-                        backing[idx] = (Float16)r;
-                        backing[hw + idx] = (Float16)g;
-                        backing[hw * 2 + idx] = (Float16)b;
+                        int idx = rowIdxBase + x;
+                        Float16 hr = (Float16)r, hg = (Float16)g, hb = (Float16)b;
+                        backing[idx] = hr;
+                        backing[hw + idx] = hg;
+                        backing[hw * 2 + idx] = hb;
+                        for (int c = 3; c < ch; c++)
+                        {
+                            int mod = c % 3;
+                            backing[hw * c + idx] = (ch == 7 && c == 6) ? (Float16)0.5f : (mod == 0 ? hr : mod == 1 ? hg : hb);
+                        }
                     }
                 }
-            });
+            };
+            if (useParallel) Parallel.For(0, alignedH, fillRow);
+            else for (int y = 0; y < alignedH; y++) fillRow(y);
+
             var tensor = new DenseTensor<Float16>(rentedFp16.AsMemory(0, elemCount), dims);
             return new List<NamedOnnxValue> { NamedOnnxValue.CreateFromTensor(spec.InputName, tensor) };
         }
@@ -1619,10 +1979,11 @@ public static class ModelEngine
         {
             rentedFp32 = System.Buffers.ArrayPool<float>.Shared.Rent(elemCount);
             var backing = rentedFp32;
-            Parallel.For(0, alignedH, CpuTopologyScheduler.EngineParallelOptions, y =>
+            Action<int> fillRow = y =>
             {
                 int sy = Math.Clamp(padStartY + Math.Min(y, cropH - 1), 0, imgHeight - 1);
                 int srcRowBase = sy * imgWidth * 4;
+                int rowIdxBase = y * alignedW;
                 for (int x = 0; x < alignedW; x++)
                 {
                     int sx = Math.Clamp(padStartX + Math.Min(x, cropW - 1), 0, imgWidth - 1);
@@ -1635,25 +1996,178 @@ public static class ModelEngine
 
                     if (ch == 1)
                     {
-                        backing[y * alignedW + x] = 0.299f * r + 0.587f * g + 0.114f * b;
+                        backing[rowIdxBase + x] = 0.299f * r + 0.587f * g + 0.114f * b;
                     }
                     else if (chLast)
                     {
-                        int dp = (y * alignedW + x) * ch;
-                        backing[dp] = r;
-                        backing[dp + 1] = g;
-                        backing[dp + 2] = b;
+                        int dp = (rowIdxBase + x) * ch;
+                        for (int c = 0; c < ch; c++)
+                        {
+                            int mod = c % 3;
+                            backing[dp + c] = (ch == 7 && c == 6) ? 0.5f : (mod == 0 ? r : mod == 1 ? g : b);
+                        }
                     }
                     else
                     {
-                        int idx = y * alignedW + x;
+                        int idx = rowIdxBase + x;
                         backing[idx] = r;
                         backing[hw + idx] = g;
                         backing[hw * 2 + idx] = b;
+                        for (int c = 3; c < ch; c++)
+                        {
+                            int mod = c % 3;
+                            backing[hw * c + idx] = (ch == 7 && c == 6) ? 0.5f : (mod == 0 ? r : mod == 1 ? g : b);
+                        }
+                    }
+                }
+            };
+            if (useParallel) Parallel.For(0, alignedH, fillRow);
+            else for (int y = 0; y < alignedH; y++) fillRow(y);
+
+            var tensor = new DenseTensor<float>(rentedFp32.AsMemory(0, elemCount), dims);
+            return new List<NamedOnnxValue> { NamedOnnxValue.CreateFromTensor(spec.InputName, tensor) };
+        }
+    }
+
+    /// <summary>
+    /// Packs N uniform tiles into a single [N, C, H, W] (or [N, H, W, C]) pooled tensor so DirectML saturates GPU
+    /// compute &amp; VRAM with far fewer CPU-GPU fence stalls.
+    /// </summary>
+    public static List<NamedOnnxValue> BuildBatchedPooledInputTensorsFromRgba32(
+        byte[] rgba32,
+        int imgWidth,
+        int imgHeight,
+        IReadOnlyList<(int PadStartX, int PadStartY, int CropW, int CropH)> crops,
+        int alignedW,
+        int alignedH,
+        ModelTensorSpec spec,
+        out float[]? rentedFp32,
+        out Float16[]? rentedFp16)
+    {
+        int batch = Math.Max(1, crops.Count);
+        int ch = Math.Max(1, spec.InputChannels);
+        int[] dims = spec.ChannelLast
+            ? new[] { batch, alignedH, alignedW, ch }
+            : new[] { batch, ch, alignedH, alignedW };
+        bool signed = spec.NormalizeSigned;
+        bool swapRb = spec.SwapRB;
+        bool chLast = spec.ChannelLast;
+        int hw = alignedW * alignedH;
+        int tileElems = hw * ch;
+        int totalElems = tileElems * batch;
+        const float inv255 = 1f / 255f;
+
+        rentedFp32 = null;
+        rentedFp16 = null;
+
+        if (spec.UseFloat16)
+        {
+            rentedFp16 = System.Buffers.ArrayPool<Float16>.Shared.Rent(totalElems);
+            var backing = rentedFp16;
+            Parallel.For(0, batch * alignedH, rowGlobal =>
+            {
+                int bIdx = rowGlobal / alignedH;
+                int y = rowGlobal - bIdx * alignedH;
+                var cItem = crops[bIdx];
+                int tileBase = bIdx * tileElems;
+                int sy = Math.Clamp(cItem.PadStartY + Math.Min(y, cItem.CropH - 1), 0, imgHeight - 1);
+                int srcRowBase = sy * imgWidth * 4;
+                int rowIdxBase = y * alignedW;
+                for (int x = 0; x < alignedW; x++)
+                {
+                    int sx = Math.Clamp(cItem.PadStartX + Math.Min(x, cItem.CropW - 1), 0, imgWidth - 1);
+                    int sp = srcRowBase + sx * 4;
+                    float r = rgba32[sp] * inv255;
+                    float g = rgba32[sp + 1] * inv255;
+                    float b = rgba32[sp + 2] * inv255;
+                    if (signed) { r = r * 2f - 1f; g = g * 2f - 1f; b = b * 2f - 1f; }
+                    if (swapRb) (r, b) = (b, r);
+
+                    if (ch == 1)
+                    {
+                        backing[tileBase + rowIdxBase + x] = (Float16)(0.299f * r + 0.587f * g + 0.114f * b);
+                    }
+                    else if (chLast)
+                    {
+                        int dp = tileBase + (rowIdxBase + x) * ch;
+                        Float16 hr = (Float16)r, hg = (Float16)g, hb = (Float16)b;
+                        for (int c = 0; c < ch; c++)
+                        {
+                            int mod = c % 3;
+                            backing[dp + c] = (ch == 7 && c == 6) ? (Float16)0.5f : (mod == 0 ? hr : mod == 1 ? hg : hb);
+                        }
+                    }
+                    else
+                    {
+                        int idx = rowIdxBase + x;
+                        Float16 hr = (Float16)r, hg = (Float16)g, hb = (Float16)b;
+                        backing[tileBase + idx] = hr;
+                        backing[tileBase + hw + idx] = hg;
+                        backing[tileBase + hw * 2 + idx] = hb;
+                        for (int c = 3; c < ch; c++)
+                        {
+                            int mod = c % 3;
+                            backing[tileBase + hw * c + idx] = (ch == 7 && c == 6) ? (Float16)0.5f : (mod == 0 ? hr : mod == 1 ? hg : hb);
+                        }
                     }
                 }
             });
-            var tensor = new DenseTensor<float>(rentedFp32.AsMemory(0, elemCount), dims);
+
+            var tensor = new DenseTensor<Float16>(rentedFp16.AsMemory(0, totalElems), dims);
+            return new List<NamedOnnxValue> { NamedOnnxValue.CreateFromTensor(spec.InputName, tensor) };
+        }
+        else
+        {
+            rentedFp32 = System.Buffers.ArrayPool<float>.Shared.Rent(totalElems);
+            var backing = rentedFp32;
+            Parallel.For(0, batch * alignedH, rowGlobal =>
+            {
+                int bIdx = rowGlobal / alignedH;
+                int y = rowGlobal - bIdx * alignedH;
+                var cItem = crops[bIdx];
+                int tileBase = bIdx * tileElems;
+                int sy = Math.Clamp(cItem.PadStartY + Math.Min(y, cItem.CropH - 1), 0, imgHeight - 1);
+                int srcRowBase = sy * imgWidth * 4;
+                int rowIdxBase = y * alignedW;
+                for (int x = 0; x < alignedW; x++)
+                {
+                    int sx = Math.Clamp(cItem.PadStartX + Math.Min(x, cItem.CropW - 1), 0, imgWidth - 1);
+                    int sp = srcRowBase + sx * 4;
+                    float r = rgba32[sp] * inv255;
+                    float g = rgba32[sp + 1] * inv255;
+                    float b = rgba32[sp + 2] * inv255;
+                    if (signed) { r = r * 2f - 1f; g = g * 2f - 1f; b = b * 2f - 1f; }
+                    if (swapRb) (r, b) = (b, r);
+
+                    if (ch == 1)
+                    {
+                        backing[tileBase + rowIdxBase + x] = 0.299f * r + 0.587f * g + 0.114f * b;
+                    }
+                    else if (chLast)
+                    {
+                        int dp = tileBase + (rowIdxBase + x) * ch;
+                        for (int c = 0; c < ch; c++)
+                        {
+                            int mod = c % 3;
+                            backing[dp + c] = (ch == 7 && c == 6) ? 0.5f : (mod == 0 ? r : mod == 1 ? g : b);
+                        }
+                    }
+                    else
+                    {
+                        int idx = rowIdxBase + x;
+                        backing[tileBase + idx] = r;
+                        backing[tileBase + hw + idx] = g;
+                        backing[tileBase + hw * 2 + idx] = b;
+                        for (int c = 3; c < ch; c++)
+                        {
+                            int mod = c % 3;
+                            backing[tileBase + hw * c + idx] = (ch == 7 && c == 6) ? 0.5f : (mod == 0 ? r : mod == 1 ? g : b);
+                        }
+                    }
+                }
+            });
+
+            var tensor = new DenseTensor<float>(rentedFp32.AsMemory(0, totalElems), dims);
             return new List<NamedOnnxValue> { NamedOnnxValue.CreateFromTensor(spec.InputName, tensor) };
         }
     }
@@ -1672,7 +2186,8 @@ public static class ModelEngine
         int dstOffsetX,
         int dstOffsetY,
         int copyW,
-        int copyH)
+        int copyH,
+        int batchIndex = 0)
     {
         bool signed = spec.NormalizeSigned;
         bool swapRb = spec.SwapRB;
@@ -1685,12 +2200,13 @@ public static class ModelEngine
             int outW = chLast ? dims[2] : dims[3];
             int outC = chLast ? dims[3] : dims[1];
             var dense = t16 as DenseTensor<Float16> ?? t16.ToDenseTensor();
-            var buf = dense.Buffer;
             int hw = outW * outH;
+            int sliceLen = hw * outC;
+            var buf = dense.Buffer.Slice(batchIndex * sliceLen, sliceLen);
             int validH = Math.Min(copyH, Math.Min(outH - srcOffsetY, dstHeight - dstOffsetY));
             int validW = Math.Min(copyW, Math.Min(outW - srcOffsetX, dstWidth - dstOffsetX));
 
-            Parallel.For(0, Math.Max(0, validH), CpuTopologyScheduler.EngineParallelOptions, row =>
+            Parallel.For(0, Math.Max(0, validH), row =>
             {
                 var span = buf.Span;
                 int sy = srcOffsetY + row;
@@ -1736,12 +2252,13 @@ public static class ModelEngine
             int outW = chLast ? dims[2] : dims[3];
             int outC = chLast ? dims[3] : dims[1];
             var dense = t32 as DenseTensor<float> ?? t32.ToDenseTensor();
-            var buf = dense.Buffer;
             int hw = outW * outH;
+            int sliceLen = hw * outC;
+            var buf = dense.Buffer.Slice(batchIndex * sliceLen, sliceLen);
             int validH = Math.Min(copyH, Math.Min(outH - srcOffsetY, dstHeight - dstOffsetY));
             int validW = Math.Min(copyW, Math.Min(outW - srcOffsetX, dstWidth - dstOffsetX));
 
-            Parallel.For(0, Math.Max(0, validH), CpuTopologyScheduler.EngineParallelOptions, row =>
+            Parallel.For(0, Math.Max(0, validH), row =>
             {
                 var span = buf.Span;
                 int sy = srcOffsetY + row;
@@ -1784,6 +2301,40 @@ public static class ModelEngine
     /// <summary>
     /// Writes the ONNX FP32/FP16 output tensor directly to a raw 8-bit RGBA32 byte[] buffer without creating a Bitmap.
     /// </summary>
+    private static bool Is255OutputRange(ReadOnlySpan<float> span)
+    {
+        float maxAbs = 0f;
+        int finiteCount = 0, above4Count = 0;
+        int step = Math.Max(1, span.Length / 1024);
+        for (int k = 0; k < span.Length; k += step)
+        {
+            float v = span[k];
+            if (!float.IsFinite(v)) continue;
+            finiteCount++;
+            float av = MathF.Abs(v);
+            if (av > maxAbs) maxAbs = av;
+            if (av > 4.0f) above4Count++;
+        }
+        return finiteCount > 0 && maxAbs > 16.0f && above4Count * 4 >= finiteCount;
+    }
+
+    private static bool Is255OutputRange(ReadOnlySpan<Float16> span)
+    {
+        float maxAbs = 0f;
+        int finiteCount = 0, above4Count = 0;
+        int step = Math.Max(1, span.Length / 1024);
+        for (int k = 0; k < span.Length; k += step)
+        {
+            float v = (float)span[k];
+            if (!float.IsFinite(v)) continue;
+            finiteCount++;
+            float av = MathF.Abs(v);
+            if (av > maxAbs) maxAbs = av;
+            if (av > 4.0f) above4Count++;
+        }
+        return finiteCount > 0 && maxAbs > 16.0f && above4Count * 4 >= finiteCount;
+    }
+
     public static void WriteTensorToRgba32(
         DisposableNamedOnnxValue outputValue,
         ModelTensorSpec spec,
@@ -1795,7 +2346,8 @@ public static class ModelEngine
         int dstOffsetX,
         int dstOffsetY,
         int copyW,
-        int copyH)
+        int copyH,
+        int batchIndex = 0)
     {
         bool signed = spec.NormalizeSigned;
         bool swapRb = spec.SwapRB;
@@ -1808,12 +2360,15 @@ public static class ModelEngine
             int outW = chLast ? dims[2] : dims[3];
             int outC = chLast ? dims[3] : dims[1];
             var dense = t16 as DenseTensor<Float16> ?? t16.ToDenseTensor();
-            var buf = dense.Buffer;
             int hw = outW * outH;
+            int sliceLen = hw * outC;
+            var buf = dense.Buffer.Slice(batchIndex * sliceLen, sliceLen);
             int validH = Math.Min(copyH, Math.Min(outH - srcOffsetY, dstHeight - dstOffsetY));
             int validW = Math.Min(copyW, Math.Min(outW - srcOffsetX, dstWidth - dstOffsetX));
 
-            Parallel.For(0, Math.Max(0, validH), CpuTopologyScheduler.EngineParallelOptions, row =>
+            float mul16 = (!signed && Is255OutputRange(buf.Span)) ? 1.0f : 255.0f;
+
+            Action<int> writeRow16 = row =>
             {
                 var span = buf.Span;
                 int sy = srcOffsetY + row;
@@ -1826,15 +2381,20 @@ public static class ModelEngine
                     if (outC == 1) { r = g = b = (float)span[sy * outW + sx]; }
                     else if (chLast) { int p = (sy * outW + sx) * outC; r = (float)span[p]; g = (float)span[p + 1]; b = (float)span[p + 2]; }
                     else { int idx = sy * outW + sx; r = (float)span[idx]; g = (float)span[hw + idx]; b = (float)span[hw * 2 + idx]; }
+                    if (!float.IsFinite(r)) r = 0f;
+                    if (!float.IsFinite(g)) g = 0f;
+                    if (!float.IsFinite(b)) b = 0f;
                     if (signed) { r = (r + 1f) * 0.5f; g = (g + 1f) * 0.5f; b = (b + 1f) * 0.5f; }
                     if (swapRb) (r, b) = (b, r);
                     int dp = dstRowBase + col * 4;
-                    dstRgba32[dp] = (byte)Math.Clamp((int)MathF.Round(r * 255f), 0, 255);
-                    dstRgba32[dp + 1] = (byte)Math.Clamp((int)MathF.Round(g * 255f), 0, 255);
-                    dstRgba32[dp + 2] = (byte)Math.Clamp((int)MathF.Round(b * 255f), 0, 255);
+                    dstRgba32[dp] = (byte)Math.Clamp((int)MathF.Round(r * mul16), 0, 255);
+                    dstRgba32[dp + 1] = (byte)Math.Clamp((int)MathF.Round(g * mul16), 0, 255);
+                    dstRgba32[dp + 2] = (byte)Math.Clamp((int)MathF.Round(b * mul16), 0, 255);
                     dstRgba32[dp + 3] = 255;
                 }
-            });
+            };
+            if (validH * validW >= 131_072) Parallel.For(0, Math.Max(0, validH), writeRow16);
+            else for (int row = 0; row < validH; row++) writeRow16(row);
         }
         else
         {
@@ -1844,12 +2404,15 @@ public static class ModelEngine
             int outW = chLast ? dims[2] : dims[3];
             int outC = chLast ? dims[3] : dims[1];
             var dense = t32 as DenseTensor<float> ?? t32.ToDenseTensor();
-            var buf = dense.Buffer;
             int hw = outW * outH;
+            int sliceLen = hw * outC;
+            var buf = dense.Buffer.Slice(batchIndex * sliceLen, sliceLen);
             int validH = Math.Min(copyH, Math.Min(outH - srcOffsetY, dstHeight - dstOffsetY));
             int validW = Math.Min(copyW, Math.Min(outW - srcOffsetX, dstWidth - dstOffsetX));
 
-            Parallel.For(0, Math.Max(0, validH), CpuTopologyScheduler.EngineParallelOptions, row =>
+            float mul32 = (!signed && Is255OutputRange(buf.Span)) ? 1.0f : 255.0f;
+
+            Action<int> writeRow32 = row =>
             {
                 var span = buf.Span;
                 int sy = srcOffsetY + row;
@@ -1862,15 +2425,60 @@ public static class ModelEngine
                     if (outC == 1) { r = g = b = span[sy * outW + sx]; }
                     else if (chLast) { int p = (sy * outW + sx) * outC; r = span[p]; g = span[p + 1]; b = span[p + 2]; }
                     else { int idx = sy * outW + sx; r = span[idx]; g = span[hw + idx]; b = span[hw * 2 + idx]; }
+                    if (!float.IsFinite(r)) r = 0f;
+                    if (!float.IsFinite(g)) g = 0f;
+                    if (!float.IsFinite(b)) b = 0f;
                     if (signed) { r = (r + 1f) * 0.5f; g = (g + 1f) * 0.5f; b = (b + 1f) * 0.5f; }
                     if (swapRb) (r, b) = (b, r);
                     int dp = dstRowBase + col * 4;
-                    dstRgba32[dp] = (byte)Math.Clamp((int)MathF.Round(r * 255f), 0, 255);
-                    dstRgba32[dp + 1] = (byte)Math.Clamp((int)MathF.Round(g * 255f), 0, 255);
-                    dstRgba32[dp + 2] = (byte)Math.Clamp((int)MathF.Round(b * 255f), 0, 255);
+                    dstRgba32[dp] = (byte)Math.Clamp((int)MathF.Round(r * mul32), 0, 255);
+                    dstRgba32[dp + 1] = (byte)Math.Clamp((int)MathF.Round(g * mul32), 0, 255);
+                    dstRgba32[dp + 2] = (byte)Math.Clamp((int)MathF.Round(b * mul32), 0, 255);
                     dstRgba32[dp + 3] = 255;
                 }
-            });
+            };
+            if (validH * validW >= 131_072) Parallel.For(0, Math.Max(0, validH), writeRow32);
+            else for (int row = 0; row < validH; row++) writeRow32(row);
+        }
+    }
+
+    /// <summary>
+    /// Detects the actual spatial upscale ratio from a live ONNX output tensor and checks for FP16 NaN overflow.
+    /// </summary>
+    public static int DetectActualOutputScale(DisposableNamedOnnxValue outputValue, ModelTensorSpec spec, int inputAlignedW, out bool hasNanOverflow)
+    {
+        hasNanOverflow = false;
+        bool chLast = spec.ChannelLast;
+        if (outputValue.Value is Tensor<Float16> t16)
+        {
+            int outW = chLast ? t16.Dimensions[2] : t16.Dimensions[3];
+            var dense = t16 as DenseTensor<Float16> ?? t16.ToDenseTensor();
+            var span = dense.Buffer.Span;
+            int nanCount = 0, checkedCount = 0;
+            int step = Math.Max(1, span.Length / 512);
+            for (int k = 0; k < span.Length; k += step)
+            {
+                checkedCount++;
+                if (!float.IsFinite((float)span[k])) nanCount++;
+            }
+            if (checkedCount > 0 && nanCount * 4 >= checkedCount) hasNanOverflow = true;
+            return inputAlignedW > 0 ? Math.Max(1, outW / inputAlignedW) : Math.Max(1, spec.ScaleFactor);
+        }
+        else
+        {
+            var t32 = outputValue.AsTensor<float>();
+            int outW = chLast ? t32.Dimensions[2] : t32.Dimensions[3];
+            var dense = t32 as DenseTensor<float> ?? t32.ToDenseTensor();
+            var span = dense.Buffer.Span;
+            int nanCount = 0, checkedCount = 0;
+            int step = Math.Max(1, span.Length / 512);
+            for (int k = 0; k < span.Length; k += step)
+            {
+                checkedCount++;
+                if (!float.IsFinite(span[k])) nanCount++;
+            }
+            if (checkedCount > 0 && nanCount * 4 >= checkedCount) hasNanOverflow = true;
+            return inputAlignedW > 0 ? Math.Max(1, outW / inputAlignedW) : Math.Max(1, spec.ScaleFactor);
         }
     }
 
@@ -1950,5 +2558,841 @@ public static class ModelEngine
                 dst[dp + 3] = 255;
             }
         });
+    }
+
+    /// <summary>
+    /// Writes N uniform tiles directly into a pre-allocated pinned FP32 or FP16 input buffer (zero per-tile allocation)
+    /// for the triple-buffered OrtIoBinding ring pipeline.
+    /// </summary>
+    public static void FillBatchedInputBufferFromRgba32(
+        byte[] rgba32,
+        int imgWidth,
+        int imgHeight,
+        ReadOnlySpan<(int PadStartX, int PadStartY, int CropW, int CropH)> crops,
+        int alignedW,
+        int alignedH,
+        ModelTensorSpec spec,
+        float[]? dstFp32,
+        Float16[]? dstFp16)
+    {
+        int batch = crops.Length;
+        int ch = Math.Max(1, spec.InputChannels);
+        bool signed = spec.NormalizeSigned;
+        bool swapRb = spec.SwapRB;
+        bool chLast = spec.ChannelLast;
+        int hw = alignedW * alignedH;
+        int singleElems = hw * ch;
+        const float inv255 = 1f / 255f;
+
+        if (spec.UseFloat16)
+        {
+            var backing = dstFp16!;
+            for (int b = 0; b < batch; b++)
+            {
+                var crop = crops[b];
+                int bOff = b * singleElems;
+                for (int y = 0; y < alignedH; y++)
+                {
+                    int sy = Math.Clamp(crop.PadStartY + Math.Min(y, crop.CropH - 1), 0, imgHeight - 1);
+                    int srcRowBase = sy * imgWidth * 4;
+                    int rowIdxBase = y * alignedW;
+                    for (int x = 0; x < alignedW; x++)
+                    {
+                        int sx = Math.Clamp(crop.PadStartX + Math.Min(x, crop.CropW - 1), 0, imgWidth - 1);
+                        int sp = srcRowBase + sx * 4;
+                        float r = rgba32[sp] * inv255;
+                        float g = rgba32[sp + 1] * inv255;
+                        float bVal = rgba32[sp + 2] * inv255;
+                        if (signed) { r = r * 2f - 1f; g = g * 2f - 1f; bVal = bVal * 2f - 1f; }
+                        if (swapRb) (r, bVal) = (bVal, r);
+
+                        if (ch == 1)
+                        {
+                            backing[bOff + rowIdxBase + x] = (Float16)(0.299f * r + 0.587f * g + 0.114f * bVal);
+                        }
+                        else if (chLast)
+                        {
+                            int dp = bOff + (rowIdxBase + x) * ch;
+                            Float16 hr = (Float16)r, hg = (Float16)g, hb = (Float16)bVal;
+                            for (int c = 0; c < ch; c++)
+                            {
+                                int mod = c % 3;
+                                backing[dp + c] = (ch == 7 && c == 6) ? (Float16)0.5f : (mod == 0 ? hr : mod == 1 ? hg : hb);
+                            }
+                        }
+                        else
+                        {
+                            int idx = bOff + rowIdxBase + x;
+                            Float16 hr = (Float16)r, hg = (Float16)g, hb = (Float16)bVal;
+                            backing[idx] = hr;
+                            backing[hw + idx] = hg;
+                            backing[hw * 2 + idx] = hb;
+                            for (int c = 3; c < ch; c++)
+                            {
+                                int mod = c % 3;
+                                backing[hw * c + idx] = (ch == 7 && c == 6) ? (Float16)0.5f : (mod == 0 ? hr : mod == 1 ? hg : hb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            var backing = dstFp32!;
+            for (int b = 0; b < batch; b++)
+            {
+                var crop = crops[b];
+                int bOff = b * singleElems;
+                for (int y = 0; y < alignedH; y++)
+                {
+                    int sy = Math.Clamp(crop.PadStartY + Math.Min(y, crop.CropH - 1), 0, imgHeight - 1);
+                    int srcRowBase = sy * imgWidth * 4;
+                    int rowIdxBase = y * alignedW;
+                    for (int x = 0; x < alignedW; x++)
+                    {
+                        int sx = Math.Clamp(crop.PadStartX + Math.Min(x, crop.CropW - 1), 0, imgWidth - 1);
+                        int sp = srcRowBase + sx * 4;
+                        float r = rgba32[sp] * inv255;
+                        float g = rgba32[sp + 1] * inv255;
+                        float bVal = rgba32[sp + 2] * inv255;
+                        if (signed) { r = r * 2f - 1f; g = g * 2f - 1f; bVal = bVal * 2f - 1f; }
+                        if (swapRb) (r, bVal) = (bVal, r);
+
+                        if (ch == 1)
+                        {
+                            backing[bOff + rowIdxBase + x] = 0.299f * r + 0.587f * g + 0.114f * bVal;
+                        }
+                        else if (chLast)
+                        {
+                            int dp = bOff + (rowIdxBase + x) * ch;
+                            for (int c = 0; c < ch; c++)
+                            {
+                                int mod = c % 3;
+                                backing[dp + c] = (ch == 7 && c == 6) ? 0.5f : (mod == 0 ? r : mod == 1 ? g : bVal);
+                            }
+                        }
+                        else
+                        {
+                            int idx = bOff + rowIdxBase + x;
+                            backing[idx] = r;
+                            backing[hw + idx] = g;
+                            backing[hw * 2 + idx] = bVal;
+                            for (int c = 3; c < ch; c++)
+                            {
+                                int mod = c % 3;
+                                backing[hw * c + idx] = (ch == 7 && c == 6) ? 0.5f : (mod == 0 ? r : mod == 1 ? g : bVal);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Checks whether a pinned raw output buffer contains widespread NaN/Inf values (FP16 overflow guard).
+    /// </summary>
+    public static bool CheckRawBufferNan(float[]? srcFp32, Float16[]? srcFp16, int elemCount)
+        => CheckRawBufferNan(srcFp32, srcFp16, elemCount, out _, out _, out _, out _);
+
+    public static bool CheckRawBufferNan(
+        float[]? srcFp32,
+        Float16[]? srcFp16,
+        int elemCount,
+        out float minVal,
+        out float maxVal,
+        out int nanCount,
+        out int blackCount)
+    {
+        nanCount = 0;
+        blackCount = 0;
+        int checkedCount = 0;
+        minVal = float.PositiveInfinity;
+        maxVal = float.NegativeInfinity;
+        int step = Math.Max(1, elemCount / 512);
+        if (srcFp16 != null)
+        {
+            for (int k = 0; k < elemCount; k += step)
+            {
+                checkedCount++;
+                float v = (float)srcFp16[k];
+                if (!float.IsFinite(v)) { nanCount++; continue; }
+                if (v < minVal) minVal = v;
+                if (v > maxVal) maxVal = v;
+                // <= 0.002f renders as 0 (pure black) in 8-bit RGB
+                if (v <= 0.002f) blackCount++;
+            }
+        }
+        else if (srcFp32 != null)
+        {
+            for (int k = 0; k < elemCount; k += step)
+            {
+                checkedCount++;
+                float v = srcFp32[k];
+                if (!float.IsFinite(v)) { nanCount++; continue; }
+                if (v < minVal) minVal = v;
+                if (v > maxVal) maxVal = v;
+                if (v <= 0.002f) blackCount++;
+            }
+        }
+        if (checkedCount == 0) return false;
+        if (!float.IsFinite(minVal)) minVal = 0f;
+        if (!float.IsFinite(maxVal)) maxVal = 0f;
+        // True NaN/Inf overflow OR silent black output (every sampled value clamps to 0 in 8-bit RGB)
+        return (nanCount * 4 >= checkedCount) || (blackCount == checkedCount);
+    }
+
+    /// <summary>
+    /// Decodes a pinned DMA output buffer directly into an RGBA32 target array (zero intermediate tensor wrapper).
+    /// </summary>
+    public static void WriteRawBufferToRgba32(
+        float[]? srcFp32,
+        Float16[]? srcFp16,
+        int outW,
+        int outH,
+        int outC,
+        ModelTensorSpec spec,
+        byte[] dstRgba32,
+        int dstWidth,
+        int dstHeight,
+        int srcOffsetX,
+        int srcOffsetY,
+        int dstOffsetX,
+        int dstOffsetY,
+        int copyW,
+        int copyH,
+        int batchIndex = 0)
+    {
+        bool signed = spec.NormalizeSigned;
+        bool swapRb = spec.SwapRB;
+        bool chLast = spec.ChannelLast;
+        int hw = outW * outH;
+        int sliceLen = hw * outC;
+        int bOff = batchIndex * sliceLen;
+        int validH = Math.Min(copyH, Math.Min(outH - srcOffsetY, dstHeight - dstOffsetY));
+        int validW = Math.Min(copyW, Math.Min(outW - srcOffsetX, dstWidth - dstOffsetX));
+
+        if (srcFp16 != null)
+        {
+            float mul = (!signed && Is255OutputRange(srcFp16.AsSpan(bOff, sliceLen))) ? 1.0f : 255.0f;
+
+            for (int row = 0; row < validH; row++)
+            {
+                int sy = srcOffsetY + row;
+                int dy = dstOffsetY + row;
+                int dstRowBase = (dy * dstWidth + dstOffsetX) * 4;
+                for (int col = 0; col < validW; col++)
+                {
+                    int sx = srcOffsetX + col;
+                    float r, g, b;
+                    if (outC == 1) { r = g = b = (float)srcFp16[bOff + sy * outW + sx]; }
+                    else if (chLast) { int p = bOff + (sy * outW + sx) * outC; r = (float)srcFp16[p]; g = (float)srcFp16[p + 1]; b = (float)srcFp16[p + 2]; }
+                    else { int idx = bOff + sy * outW + sx; r = (float)srcFp16[idx]; g = (float)srcFp16[hw + idx]; b = (float)srcFp16[hw * 2 + idx]; }
+                    if (!float.IsFinite(r)) r = 0f;
+                    if (!float.IsFinite(g)) g = 0f;
+                    if (!float.IsFinite(b)) b = 0f;
+                    if (signed) { r = (r + 1f) * 0.5f; g = (g + 1f) * 0.5f; b = (b + 1f) * 0.5f; }
+                    if (swapRb) (r, b) = (b, r);
+                    int dp = dstRowBase + col * 4;
+                    dstRgba32[dp] = (byte)Math.Clamp((int)MathF.Round(r * mul), 0, 255);
+                    dstRgba32[dp + 1] = (byte)Math.Clamp((int)MathF.Round(g * mul), 0, 255);
+                    dstRgba32[dp + 2] = (byte)Math.Clamp((int)MathF.Round(b * mul), 0, 255);
+                    dstRgba32[dp + 3] = 255;
+                }
+            }
+        }
+        else if (srcFp32 != null)
+        {
+            float mul = (!signed && Is255OutputRange(srcFp32.AsSpan(bOff, sliceLen))) ? 1.0f : 255.0f;
+
+            for (int row = 0; row < validH; row++)
+            {
+                int sy = srcOffsetY + row;
+                int dy = dstOffsetY + row;
+                int dstRowBase = (dy * dstWidth + dstOffsetX) * 4;
+                for (int col = 0; col < validW; col++)
+                {
+                    int sx = srcOffsetX + col;
+                    float r, g, b;
+                    if (outC == 1) { r = g = b = srcFp32[bOff + sy * outW + sx]; }
+                    else if (chLast) { int p = bOff + (sy * outW + sx) * outC; r = srcFp32[p]; g = srcFp32[p + 1]; b = srcFp32[p + 2]; }
+                    else { int idx = bOff + sy * outW + sx; r = srcFp32[idx]; g = srcFp32[hw + idx]; b = srcFp32[hw * 2 + idx]; }
+                    if (!float.IsFinite(r)) r = 0f;
+                    if (!float.IsFinite(g)) g = 0f;
+                    if (!float.IsFinite(b)) b = 0f;
+                    if (signed) { r = (r + 1f) * 0.5f; g = (g + 1f) * 0.5f; b = (b + 1f) * 0.5f; }
+                    if (swapRb) (r, b) = (b, r);
+                    int dp = dstRowBase + col * 4;
+                    dstRgba32[dp] = (byte)Math.Clamp((int)MathF.Round(r * mul), 0, 255);
+                    dstRgba32[dp + 1] = (byte)Math.Clamp((int)MathF.Round(g * mul), 0, 255);
+                    dstRgba32[dp + 2] = (byte)Math.Clamp((int)MathF.Round(b * mul), 0, 255);
+                    dstRgba32[dp + 3] = 255;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Decodes a pinned DMA output buffer directly into a 16-bit RGBA64LE target array (zero intermediate tensor wrapper).
+    /// </summary>
+    public static void WriteRawBufferToRgba64(
+        float[]? srcFp32,
+        Float16[]? srcFp16,
+        int outW,
+        int outH,
+        int outC,
+        ModelTensorSpec spec,
+        ushort[] dstRgba64,
+        int dstWidth,
+        int dstHeight,
+        int srcOffsetX,
+        int srcOffsetY,
+        int dstOffsetX,
+        int dstOffsetY,
+        int copyW,
+        int copyH,
+        int batchIndex = 0)
+    {
+        bool signed = spec.NormalizeSigned;
+        bool swapRb = spec.SwapRB;
+        bool chLast = spec.ChannelLast;
+        int hw = outW * outH;
+        int sliceLen = hw * outC;
+        int bOff = batchIndex * sliceLen;
+        int validH = Math.Min(copyH, Math.Min(outH - srcOffsetY, dstHeight - dstOffsetY));
+        int validW = Math.Min(copyW, Math.Min(outW - srcOffsetX, dstWidth - dstOffsetX));
+
+        if (srcFp16 != null)
+        {
+            float mul = (!signed && Is255OutputRange(srcFp16.AsSpan(bOff, sliceLen))) ? (65535.0f / 255.0f) : 65535.0f;
+
+            for (int row = 0; row < validH; row++)
+            {
+                int sy = srcOffsetY + row;
+                int dy = dstOffsetY + row;
+                int dstRowBase = (dy * dstWidth + dstOffsetX) * 4;
+                for (int col = 0; col < validW; col++)
+                {
+                    int sx = srcOffsetX + col;
+                    float r, g, b;
+                    if (outC == 1) { r = g = b = (float)srcFp16[bOff + sy * outW + sx]; }
+                    else if (chLast) { int p = bOff + (sy * outW + sx) * outC; r = (float)srcFp16[p]; g = (float)srcFp16[p + 1]; b = (float)srcFp16[p + 2]; }
+                    else { int idx = bOff + sy * outW + sx; r = (float)srcFp16[idx]; g = (float)srcFp16[hw + idx]; b = (float)srcFp16[hw * 2 + idx]; }
+                    if (!float.IsFinite(r)) r = 0f;
+                    if (!float.IsFinite(g)) g = 0f;
+                    if (!float.IsFinite(b)) b = 0f;
+                    if (signed) { r = (r + 1f) * 0.5f; g = (g + 1f) * 0.5f; b = (b + 1f) * 0.5f; }
+                    if (swapRb) (r, b) = (b, r);
+                    int dp = dstRowBase + col * 4;
+                    dstRgba64[dp] = (ushort)Math.Clamp((int)MathF.Round(r * mul), 0, 65535);
+                    dstRgba64[dp + 1] = (ushort)Math.Clamp((int)MathF.Round(g * mul), 0, 65535);
+                    dstRgba64[dp + 2] = (ushort)Math.Clamp((int)MathF.Round(b * mul), 0, 65535);
+                    dstRgba64[dp + 3] = 65535;
+                }
+            }
+        }
+        else if (srcFp32 != null)
+        {
+            float mul = (!signed && Is255OutputRange(srcFp32.AsSpan(bOff, sliceLen))) ? (65535.0f / 255.0f) : 65535.0f;
+
+            for (int row = 0; row < validH; row++)
+            {
+                int sy = srcOffsetY + row;
+                int dy = dstOffsetY + row;
+                int dstRowBase = (dy * dstWidth + dstOffsetX) * 4;
+                for (int col = 0; col < validW; col++)
+                {
+                    int sx = srcOffsetX + col;
+                    float r, g, b;
+                    if (outC == 1) { r = g = b = srcFp32[bOff + sy * outW + sx]; }
+                    else if (chLast) { int p = bOff + (sy * outW + sx) * outC; r = srcFp32[p]; g = srcFp32[p + 1]; b = srcFp32[p + 2]; }
+                    else { int idx = bOff + sy * outW + sx; r = srcFp32[idx]; g = srcFp32[hw + idx]; b = srcFp32[hw * 2 + idx]; }
+                    if (!float.IsFinite(r)) r = 0f;
+                    if (!float.IsFinite(g)) g = 0f;
+                    if (!float.IsFinite(b)) b = 0f;
+                    if (signed) { r = (r + 1f) * 0.5f; g = (g + 1f) * 0.5f; b = (b + 1f) * 0.5f; }
+                    if (swapRb) (r, b) = (b, r);
+                    int dp = dstRowBase + col * 4;
+                    dstRgba64[dp] = (ushort)Math.Clamp((int)MathF.Round(r * mul), 0, 65535);
+                    dstRgba64[dp + 1] = (ushort)Math.Clamp((int)MathF.Round(g * mul), 0, 65535);
+                    dstRgba64[dp + 2] = (ushort)Math.Clamp((int)MathF.Round(b * mul), 0, 65535);
+                    dstRgba64[dp + 3] = 65535;
+                }
+            }
+        }
+    }
+
+
+    /// <summary>
+    /// Applies a continuous [0..1] AI alpha matte (e.g. BiRefNet-Matting 1024x1024) onto the original full-resolution
+    /// image with native multi-pass Foreground Color Estimation (magenta/purple/navy halo decontamination without
+    /// eroding or sawing edges) and optional crisp 0/255 Cutout Binary Alpha output.
+    /// </summary>
+    public static Bitmap ApplyMattingWithForegroundEstimation(
+        Bitmap source,
+        float[] matte01,
+        int matteW,
+        int matteH,
+        int alphaCutoutMode = 1,
+        int bleedThresholdPercent = 30)
+    {
+        int w = source.Width;
+        int h = source.Height;
+        int count = w * h;
+
+        float[] rArr = new float[count];
+        float[] gArr = new float[count];
+        float[] bArr = new float[count];
+        byte[] srcAlpha = new byte[count];
+        bool srcHasAlphaFmt = Image.IsAlphaPixelFormat(source.PixelFormat);
+        bool srcHasSemi = false;
+
+        using (var argb = source.PixelFormat == PixelFormat.Format32bppArgb
+            ? (Bitmap)source.Clone()
+            : source.Clone(new Rectangle(0, 0, w, h), PixelFormat.Format32bppArgb))
+        {
+            BitmapData data = argb.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                unsafe
+                {
+                    byte* ptr = (byte*)data.Scan0;
+                    for (int y = 0; y < h; y++)
+                    {
+                        byte* row = ptr + y * data.Stride;
+                        int rowOffset = y * w;
+                        for (int x = 0; x < w; x++)
+                        {
+                            int idx = rowOffset + x;
+                            bArr[idx] = row[x * 4];
+                            gArr[idx] = row[x * 4 + 1];
+                            rArr[idx] = row[x * 4 + 2];
+                            byte sa = srcHasAlphaFmt ? row[x * 4 + 3] : (byte)255;
+                            srcAlpha[idx] = sa;
+                            if (sa > 0 && sa < 255) srcHasSemi = true;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                argb.UnlockBits(data);
+            }
+        }
+
+        // 1) Bilinearly resample the high-res BiRefNet matte onto source dimensions
+        float[] alpha = new float[count];
+        float sx = (float)matteW / w;
+        float sy = (float)matteH / h;
+        Parallel.For(0, h, y =>
+        {
+            float fy = (y + 0.5f) * sy - 0.5f;
+            int y0 = Math.Clamp((int)MathF.Floor(fy), 0, matteH - 1);
+            int y1 = Math.Clamp(y0 + 1, 0, matteH - 1);
+            float wy = Math.Clamp(fy - MathF.Floor(fy), 0f, 1f);
+            int mRow0 = y0 * matteW;
+            int mRow1 = y1 * matteW;
+            int outRow = y * w;
+
+            for (int x = 0; x < w; x++)
+            {
+                float fx = (x + 0.5f) * sx - 0.5f;
+                int x0 = Math.Clamp((int)MathF.Floor(fx), 0, matteW - 1);
+                int x1 = Math.Clamp(x0 + 1, 0, matteW - 1);
+                float wx = Math.Clamp(fx - MathF.Floor(fx), 0f, 1f);
+
+                float a00 = matte01[mRow0 + x0];
+                float a10 = matte01[mRow0 + x1];
+                float a01 = matte01[mRow1 + x0];
+                float a11 = matte01[mRow1 + x1];
+                float top = a00 + (a10 - a00) * wx;
+                float bot = a01 + (a11 - a01) * wx;
+                float m = top + (bot - top) * wy;
+
+                // Respect already-transparent source pixels (srcAlpha == 0 stays 0)
+                if (srcHasAlphaFmt && srcAlpha[outRow + x] == 0)
+                    m = 0f;
+
+                alpha[outRow + x] = Math.Clamp(m, 0f, 1f);
+            }
+        });
+
+        // 2) Foreground Color Estimation (multi-pass boundary color decontamination):
+        // Identify clean interior foreground donors (high matte alpha & not outer rim) and propagate
+        // true interior colors smoothly across the boundary band to remove magenta/navy halo bleed
+        // without eroding or sawing the silhouette.
+        bool[] cleanDonor = new bool[count];
+        int donorCount = 0;
+        for (int i = 0; i < count; i++)
+        {
+            if (alpha[i] >= 0.96f && (!srcHasAlphaFmt || srcAlpha[i] >= 245))
+            {
+                cleanDonor[i] = true;
+                donorCount++;
+            }
+        }
+
+        // Erode cleanDonor by 2px so outermost halo-contaminated pixels are reconstructed from clean interior
+        if (donorCount > 64 && w >= 5 && h >= 5)
+        {
+            bool[] eroded = new bool[count];
+            for (int pass = 0; pass < 2; pass++)
+            {
+                Array.Clear(eroded, 0, count);
+                Parallel.For(1, h - 1, y =>
+                {
+                    int row = y * w;
+                    for (int x = 1; x < w - 1; x++)
+                    {
+                        int idx = row + x;
+                        if (cleanDonor[idx]
+                            && cleanDonor[idx - 1] && cleanDonor[idx + 1]
+                            && cleanDonor[idx - w] && cleanDonor[idx + w])
+                        {
+                            eroded[idx] = true;
+                        }
+                    }
+                });
+                int erodedCount = 0;
+                for (int i = 0; i < count; i++) if (eroded[i]) erodedCount++;
+                if (erodedCount < 16) break;
+                Array.Copy(eroded, cleanDonor, count);
+            }
+        }
+
+        float[] fgR = (float[])rArr.Clone();
+        float[] fgG = (float[])gArr.Clone();
+        float[] fgB = (float[])bArr.Clone();
+        bool[] known = (bool[])cleanDonor.Clone();
+        float[] nextR = (float[])fgR.Clone();
+        float[] nextG = (float[])fgG.Clone();
+        float[] nextB = (float[])fgB.Clone();
+        bool[] nextKnown = (bool[])known.Clone();
+
+        for (int pass = 0; pass < 14; pass++)
+        {
+            int changed = 0;
+            Parallel.For(0, h, y =>
+            {
+                int row = y * w;
+                bool localChanged = false;
+                for (int x = 0; x < w; x++)
+                {
+                    int idx = row + x;
+                    if (known[idx] || alpha[idx] < 0.01f) continue;
+
+                    float sr = 0f, sg = 0f, sb = 0f;
+                    int n = 0;
+                    for (int dy = -1; dy <= 1; dy++)
+                    {
+                        int ny = y + dy;
+                        if (ny < 0 || ny >= h) continue;
+                        int nRow = ny * w;
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            if (dx == 0 && dy == 0) continue;
+                            int nx = x + dx;
+                            if (nx < 0 || nx >= w) continue;
+                            int nIdx = nRow + nx;
+                            if (!known[nIdx]) continue;
+                            sr += fgR[nIdx];
+                            sg += fgG[nIdx];
+                            sb += fgB[nIdx];
+                            n++;
+                        }
+                    }
+                    if (n > 0)
+                    {
+                        nextR[idx] = sr / n;
+                        nextG[idx] = sg / n;
+                        nextB[idx] = sb / n;
+                        nextKnown[idx] = true;
+                        localChanged = true;
+                    }
+                }
+                if (localChanged) System.Threading.Interlocked.Exchange(ref changed, 1);
+            });
+            if (changed == 0) break;
+            Array.Copy(nextR, fgR, count);
+            Array.Copy(nextG, fgG, count);
+            Array.Copy(nextB, fgB, count);
+            Array.Copy(nextKnown, known, count);
+        }
+
+        // 3) Decide Smooth vs Cutout Binary Alpha output
+        bool useCutout = alphaCutoutMode == 2 || (alphaCutoutMode == 1 && !srcHasSemi);
+        byte[] finalAlpha = new byte[count];
+
+        if (useCutout)
+        {
+            // Morphological outside-in border BFS flood-fill ("en dıştan en içeri tarama + aralık genişliği sızma eşiği"):
+            // - bleedThresholdPercent (0..100%): controls how narrow an opening the exterior flood-fill can squeeze through.
+            //   * 100% -> sealRadius = 0 px (can pass through even a 1px open gap, but STILL NEVER enters a completely closed interior cavity).
+            //   * 0%   -> sealRadius = maxSealRadius (blocks narrow gaps/cracks up to 2*maxSealRadius px wide).
+            // - Everything not reached from the outer borders is automatically locked to solid alpha = 255.
+            int bleedPct = Math.Clamp(bleedThresholdPercent, 0, 100);
+            bool[] isBg = new bool[count];
+            for (int i = 0; i < count; i++)
+                isBg[i] = alpha[i] < 0.5f || (srcHasAlphaFmt && srcAlpha[i] == 0);
+
+            int minDim = Math.Min(w, h);
+            int maxSealRadius = Math.Clamp((int)MathF.Round(minDim * 0.025f), 8, 64);
+            int sealRadius = (int)MathF.Round((100 - bleedPct) / 100f * maxSealRadius);
+
+            bool[] isExterior = new bool[count];
+            int[] queue = new int[count];
+
+            if (sealRadius <= 0)
+            {
+                // 100% bleed: pure 4-connected outside-in flood-fill through any connected background gap.
+                // Completely closed interior pockets are never reached and stay solid 255.
+                int qHead = 0, qTail = 0;
+                void TrySeedDirect(int idx)
+                {
+                    if (!isExterior[idx] && isBg[idx])
+                    {
+                        isExterior[idx] = true;
+                        queue[qTail++] = idx;
+                    }
+                }
+
+                for (int x = 0; x < w; x++)
+                {
+                    TrySeedDirect(x);
+                    TrySeedDirect((h - 1) * w + x);
+                }
+                for (int y = 1; y < h - 1; y++)
+                {
+                    TrySeedDirect(y * w);
+                    TrySeedDirect(y * w + (w - 1));
+                }
+
+                while (qHead < qTail)
+                {
+                    int cur = queue[qHead++];
+                    int cx = cur % w;
+                    int cy = cur / w;
+                    if (cx > 0) TrySeedDirect(cur - 1);
+                    if (cx + 1 < w) TrySeedDirect(cur + 1);
+                    if (cy > 0) TrySeedDirect(cur - w);
+                    if (cy + 1 < h) TrySeedDirect(cur + w);
+                }
+            }
+            else
+            {
+                // Step A: Multi-source 4-connected BFS distance from foreground up to sealRadius.
+                // Any gap of width <= 2 * sealRadius has distToFg <= sealRadius everywhere and is sealed!
+                short[] distToFg = new short[count];
+                Array.Fill(distToFg, short.MaxValue);
+                int qHead = 0, qTail = 0;
+
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int idx = row + x;
+                        if (isBg[idx]) continue;
+                        distToFg[idx] = 0;
+                        // Only enqueue foreground boundary pixels that touch background
+                        bool touchesBg = (x > 0 && isBg[idx - 1])
+                                      || (x + 1 < w && isBg[idx + 1])
+                                      || (y > 0 && isBg[idx - w])
+                                      || (y + 1 < h && isBg[idx + w]);
+                        if (touchesBg)
+                            queue[qTail++] = idx;
+                    }
+                }
+
+                while (qHead < qTail)
+                {
+                    int cur = queue[qHead++];
+                    short nextDist = (short)(distToFg[cur] + 1);
+                    if (nextDist > sealRadius) continue;
+
+                    int cx = cur % w;
+                    int cy = cur / w;
+                    if (cx > 0 && distToFg[cur - 1] > nextDist) { distToFg[cur - 1] = nextDist; queue[qTail++] = cur - 1; }
+                    if (cx + 1 < w && distToFg[cur + 1] > nextDist) { distToFg[cur + 1] = nextDist; queue[qTail++] = cur + 1; }
+                    if (cy > 0 && distToFg[cur - w] > nextDist) { distToFg[cur - w] = nextDist; queue[qTail++] = cur - w; }
+                    if (cy + 1 < h && distToFg[cur + w] > nextDist) { distToFg[cur + w] = nextDist; queue[qTail++] = cur + w; }
+                }
+
+                // Step B: Outside-in border BFS only through wide-enough background core (distToFg > sealRadius)
+                qHead = 0;
+                qTail = 0;
+                void TrySeedCore(int idx)
+                {
+                    if (!isExterior[idx] && isBg[idx] && distToFg[idx] > sealRadius)
+                    {
+                        isExterior[idx] = true;
+                        queue[qTail++] = idx;
+                    }
+                }
+
+                for (int x = 0; x < w; x++)
+                {
+                    TrySeedCore(x);
+                    TrySeedCore((h - 1) * w + x);
+                }
+                for (int y = 1; y < h - 1; y++)
+                {
+                    TrySeedCore(y * w);
+                    TrySeedCore(y * w + (w - 1));
+                }
+
+                while (qHead < qTail)
+                {
+                    int cur = queue[qHead++];
+                    int cx = cur % w;
+                    int cy = cur / w;
+                    if (cx > 0) TrySeedCore(cur - 1);
+                    if (cx + 1 < w) TrySeedCore(cur + 1);
+                    if (cy > 0) TrySeedCore(cur - w);
+                    if (cy + 1 < h) TrySeedCore(cur + w);
+                }
+
+                // Step C: Restore crisp outer silhouette by expanding flooded core back by sealRadius steps inside isBg
+                short[] expandDist = distToFg; // reuse buffer
+                Array.Fill(expandDist, short.MaxValue);
+                qHead = 0;
+                qTail = 0;
+
+                for (int y = 0; y < h; y++)
+                {
+                    int row = y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int idx = row + x;
+                        if (!isExterior[idx]) continue;
+                        expandDist[idx] = 0;
+                        bool touchesUnfloodedBg = (x > 0 && isBg[idx - 1] && !isExterior[idx - 1])
+                                               || (x + 1 < w && isBg[idx + 1] && !isExterior[idx + 1])
+                                               || (y > 0 && isBg[idx - w] && !isExterior[idx - w])
+                                               || (y + 1 < h && isBg[idx + w] && !isExterior[idx + w]);
+                        if (touchesUnfloodedBg)
+                            queue[qTail++] = idx;
+                    }
+                }
+
+                while (qHead < qTail)
+                {
+                    int cur = queue[qHead++];
+                    short nextStep = (short)(expandDist[cur] + 1);
+                    if (nextStep > sealRadius) continue;
+
+                    int cx = cur % w;
+                    int cy = cur / w;
+                    if (cx > 0 && isBg[cur - 1] && !isExterior[cur - 1]) { isExterior[cur - 1] = true; expandDist[cur - 1] = nextStep; queue[qTail++] = cur - 1; }
+                    if (cx + 1 < w && isBg[cur + 1] && !isExterior[cur + 1]) { isExterior[cur + 1] = true; expandDist[cur + 1] = nextStep; queue[qTail++] = cur + 1; }
+                    if (cy > 0 && isBg[cur - w] && !isExterior[cur - w]) { isExterior[cur - w] = true; expandDist[cur - w] = nextStep; queue[qTail++] = cur - w; }
+                    if (cy + 1 < h && isBg[cur + w] && !isExterior[cur + w]) { isExterior[cur + w] = true; expandDist[cur + w] = nextStep; queue[qTail++] = cur + w; }
+                }
+            }
+
+            // Exterior = 0, entire interior = solid 255
+            for (int i = 0; i < count; i++)
+                finalAlpha[i] = isExterior[i] ? (byte)0 : (byte)255;
+
+            // Remove only isolated 1px stray exterior specks (never punch interior holes)
+            if (w >= 3 && h >= 3)
+            {
+                byte[] snap = (byte[])finalAlpha.Clone();
+                Parallel.For(1, h - 1, y =>
+                {
+                    int row = y * w;
+                    int up = row - w;
+                    int dn = row + w;
+                    for (int x = 1; x < w - 1; x++)
+                    {
+                        int idx = row + x;
+                        if (snap[idx] == 0) continue;
+                        int n4 = (snap[up + x] != 0 ? 1 : 0) + (snap[dn + x] != 0 ? 1 : 0)
+                               + (snap[idx - 1] != 0 ? 1 : 0) + (snap[idx + 1] != 0 ? 1 : 0);
+                        int n8 = n4
+                               + (snap[up + x - 1] != 0 ? 1 : 0) + (snap[up + x + 1] != 0 ? 1 : 0)
+                               + (snap[dn + x - 1] != 0 ? 1 : 0) + (snap[dn + x + 1] != 0 ? 1 : 0);
+                        if (n4 == 0 || n8 <= 1)
+                            finalAlpha[idx] = 0;
+                    }
+                });
+            }
+        }
+        else
+        {
+            for (int i = 0; i < count; i++)
+            {
+                int a8 = (int)MathF.Round(alpha[i] * 255f);
+                finalAlpha[i] = a8 < 4 ? (byte)0 : (byte)Math.Clamp(a8, 0, 255);
+            }
+        }
+
+        // 4) Write clean 32-bit ARGB result (blending reconstructed FG color onto non-donor rim pixels)
+        var result = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        BitmapData outData = result.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            unsafe
+            {
+                byte* outPtr = (byte*)outData.Scan0;
+                for (int y = 0; y < h; y++)
+                {
+                    byte* outRow = outPtr + y * outData.Stride;
+                    int row = y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int idx = row + x;
+                        byte aOut = finalAlpha[idx];
+                        if (aOut == 0)
+                        {
+                            outRow[x * 4] = 0;
+                            outRow[x * 4 + 1] = 0;
+                            outRow[x * 4 + 2] = 0;
+                            outRow[x * 4 + 3] = 0;
+                            continue;
+                        }
+
+                        float rVal, gVal, bVal;
+                        if (cleanDonor[idx] || !known[idx])
+                        {
+                            rVal = rArr[idx];
+                            gVal = gArr[idx];
+                            bVal = bArr[idx];
+                        }
+                        else
+                        {
+                            // Boundary/fringe pixel: blend reconstructed interior FG color strongly where
+                            // alpha is lower or magenta/navy chroma excess is detected.
+                            float pr = rArr[idx], pg = gArr[idx], pb = bArr[idx];
+                            float nr = fgR[idx], ng = fgG[idx], nb = fgB[idx];
+                            float magExcess = (MathF.Min(pr, pb) - pg) - (MathF.Min(nr, nb) - ng);
+                            float blueExcess = (pb - pg) - (nb - ng);
+                            float wAlpha = Math.Clamp(1f - alpha[idx], 0f, 1f);
+                            float wChroma = Math.Clamp((magExcess - 6f) / 28f, 0f, 1f);
+                            float wBlue = Math.Clamp((blueExcess - 14f) / 36f, 0f, 1f);
+                            float blend = MathF.Max(wAlpha, MathF.Max(wChroma, wBlue));
+                            if (srcHasAlphaFmt && srcAlpha[idx] < 245)
+                                blend = MathF.Max(blend, 0.85f);
+
+                            rVal = pr * (1f - blend) + nr * blend;
+                            gVal = pg * (1f - blend) + ng * blend;
+                            bVal = pb * (1f - blend) + nb * blend;
+                        }
+
+                        outRow[x * 4] = (byte)Math.Clamp((int)MathF.Round(bVal), 0, 255);
+                        outRow[x * 4 + 1] = (byte)Math.Clamp((int)MathF.Round(gVal), 0, 255);
+                        outRow[x * 4 + 2] = (byte)Math.Clamp((int)MathF.Round(rVal), 0, 255);
+                        outRow[x * 4 + 3] = aOut;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            result.UnlockBits(outData);
+        }
+
+        return result;
     }
 }

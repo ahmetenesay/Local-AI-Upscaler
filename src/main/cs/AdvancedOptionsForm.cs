@@ -46,7 +46,7 @@ public sealed class AdvancedOptionsForm : Form
         _isAudioMode = isAudioMode;
 
         Text = Loc.T("adv.title");
-        Size = isVideoMode ? new Size(495, 980) : (isAudioMode ? new Size(465, 440) : new Size(465, 680));
+        Size = isVideoMode ? new Size(495, 980) : (isAudioMode ? new Size(465, 440) : new Size(451, 876));
         MinimumSize = new Size(360, 420);
         StartPosition = FormStartPosition.CenterParent;
         BackColor = HalloweenTheme.BgDeep;
@@ -88,6 +88,8 @@ public sealed class AdvancedOptionsForm : Form
             s_tileProcessing = _chkTile.Checked;
             s_lossyCompression = _chkLossy.Checked;
             s_aiAlphaUpscale = _chkAiAlpha.Checked;
+            s_alphaCutoutMode = Math.Clamp(_cmbAlphaCutoutMode.SelectedIndex, 0, 2);
+            s_mattingBleedThresholdPercent = Math.Clamp((int)_numMattingBleedPercent.Value, 0, 100);
             s_lossyQuality = _sldQuality.Value;
             ImageProcessor.PngMode = (PngCompressionMode)Math.Clamp(_cmbPngMode.SelectedIndex, 0, 2);
             ImageProcessor.PreferredOutputFormat = _cmbImageOutFormat.SelectedIndex switch
@@ -99,6 +101,7 @@ public sealed class AdvancedOptionsForm : Form
                 5 => "tga",
                 _ => "auto"
             };
+            s_appendUpscaledSuffix = _chkAppendSuffix.Checked;
             s_skipExistingFiles = _chkSkipExisting.Checked;
             s_autoRenameOnConflict = _chkAutoRename.Checked;
             s_preserveMetadata = _chkPreserveMeta.Checked;
@@ -386,6 +389,54 @@ public sealed class AdvancedOptionsForm : Form
         imageStack.Controls.Add(lblImgOut, 0, 9);
         imageStack.Controls.Add(_cmbImageOutFormat, 0, 10);
 
+        var lblAlphaCutout = new Label
+        {
+            Text = "Şeffaflık / Kenar Modu (Cutout / Minecraft):",
+            AutoSize = true,
+            ForeColor = HalloweenTheme.PumpkinLight,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 10, 0, 2)
+        };
+        _cmbAlphaCutoutMode.Items.AddRange(new object[]
+        {
+            "Yumuşak (Standart — Yarı şeffaf kenarlar korunur)",
+            "Otomatik Cutout (Dıştan içe sızma taraması, kaynak yumuşaksa korur)",
+            "Zorla Cutout (Dıştan içe tarama — İç delik açmaz, tüm öğe alfa=255)"
+        });
+        _cmbAlphaCutoutMode.SelectedIndex = Math.Clamp(s_alphaCutoutMode, 0, 2);
+        _cmbAlphaCutoutMode.Dock = DockStyle.Top;
+        _cmbAlphaCutoutMode.Margin = new Padding(0, 0, 0, 6);
+        imageStack.Controls.Add(lblAlphaCutout, 0, 11);
+        imageStack.Controls.Add(_cmbAlphaCutoutMode, 0, 12);
+
+        var bleedRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 2,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 2, 0, 8)
+        };
+        bleedRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        bleedRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 86f));
+        var lblBleed = new Label
+        {
+            Text = "BiRefNet Dıştan İçe Sızma Eşiği (%):",
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            ForeColor = HalloweenTheme.TextSecondary,
+            BackColor = Color.Transparent,
+            Margin = new Padding(0, 6, 8, 0)
+        };
+        _numMattingBleedPercent.Minimum = 0;
+        _numMattingBleedPercent.Maximum = 100;
+        _numMattingBleedPercent.Increment = 5;
+        _numMattingBleedPercent.Value = Math.Clamp(s_mattingBleedThresholdPercent, 0, 100);
+        _numMattingBleedPercent.Dock = DockStyle.Fill;
+        bleedRow.Controls.Add(lblBleed, 0, 0);
+        bleedRow.Controls.Add(_numMattingBleedPercent, 1, 0);
+        imageStack.Controls.Add(bleedRow, 0, 13);
+
         // ---------- TAB BAR ----------
         var tabBar = new Panel { Dock = DockStyle.Top, Height = 46, BackColor = HalloweenTheme.BgDeep, Padding = new Padding(14, 8, 14, 4) };
         var tabImage = new ModelTabButton { TabText = Loc.T("adv.tab.image"), IsActive = true, Bounds = new Rectangle(14, 8, 130, 32) };
@@ -416,12 +467,14 @@ public sealed class AdvancedOptionsForm : Form
 
         generalStack.Controls.Add(CreateSectionTitle("🛡️ Çakışma Koruması, Meta Veri & Otomasyon"), 0, 0);
 
+        _chkAppendSuffix.Text = "Çıktı adına _upscaled eki ekle (kapalıysa orijinal ad)";
         _chkSkipExisting.Text = "Eski dosyaların üstüne yazma (hedef dosya varsa atla)";
         _chkAutoRename.Text = "Çakışmada üzerine yazmak yerine numaralandır (_2, _3)";
         _chkPreserveMeta.Text = "Kaynak meta verilerini (EXIF / ICC / Ses etiketleri) koru";
         _chkOpenOutput.Text = "İşlem bitince çıktı klasörünü aç";
         _chkReleaseMem.Text = "İş bitiminde VRAM ve RAM belleğini temizle";
 
+        _chkAppendSuffix.Checked = s_appendUpscaledSuffix;
         _chkSkipExisting.Checked = s_skipExistingFiles;
         _chkAutoRename.Checked = s_autoRenameOnConflict;
         _chkPreserveMeta.Checked = s_preserveMetadata;
@@ -437,7 +490,7 @@ public sealed class AdvancedOptionsForm : Form
         SyncRenameState();
 
         int gRow = 1;
-        foreach (var gc in new[] { _chkSkipExisting, _chkAutoRename, _chkPreserveMeta, _chkOpenOutput, _chkReleaseMem })
+        foreach (var gc in new[] { _chkAppendSuffix, _chkSkipExisting, _chkAutoRename, _chkPreserveMeta, _chkOpenOutput, _chkReleaseMem })
         {
             gc.Dock = DockStyle.Top;
             gc.Height = 28;
@@ -520,7 +573,10 @@ public sealed class AdvancedOptionsForm : Form
     private static bool s_tileProcessing = true;
     private static bool s_lossyCompression;
     private static bool s_aiAlphaUpscale = true;
+    private static int s_alphaCutoutMode = 1; // 0=Smooth, 1=AutoCutout, 2=ForceCutout
+    private static int s_mattingBleedThresholdPercent = 30; // 0-100% outside-in morphological gap bleed threshold
     private static int s_lossyQuality = 90;
+    private static bool s_appendUpscaledSuffix = true;
     private static bool s_skipExistingFiles;
     private static bool s_autoRenameOnConflict;
     private static bool s_preserveMetadata = true;
@@ -532,7 +588,10 @@ public sealed class AdvancedOptionsForm : Form
     public static bool TileProcessing => s_tileProcessing;
     public static bool LossyCompression => s_lossyCompression;
     public static bool AiAlphaUpscale => s_aiAlphaUpscale;
+    public static int AlphaCutoutMode => s_alphaCutoutMode;
+    public static int MattingBleedThresholdPercent => s_mattingBleedThresholdPercent;
     public static int LossyQuality => s_lossyQuality;
+    public static bool AppendUpscaledSuffix => s_appendUpscaledSuffix;
     public static bool SkipExistingFiles { get => s_skipExistingFiles; set => s_skipExistingFiles = value; }
     public static bool AutoRenameOnConflict => s_autoRenameOnConflict;
     public static bool PreserveMetadata => s_preserveMetadata;
@@ -551,7 +610,10 @@ public sealed class AdvancedOptionsForm : Form
         bool preserveMetadata = true,
         bool openOutput = false,
         bool releaseMem = true,
-        int powerAction = 0)
+        int powerAction = 0,
+        bool appendUpscaledSuffix = true,
+        int alphaCutoutMode = 1,
+        int mattingBleedThresholdPercent = 30)
     {
         s_losslessCompression = lossless;
         s_tileProcessing = tile;
@@ -564,14 +626,20 @@ public sealed class AdvancedOptionsForm : Form
         s_openOutputOnFinish = openOutput;
         s_releaseMemoryAfterFinish = releaseMem;
         s_postCompletionPowerAction = Math.Clamp(powerAction, 0, 2);
+        s_appendUpscaledSuffix = appendUpscaledSuffix;
+        s_alphaCutoutMode = Math.Clamp(alphaCutoutMode, 0, 2);
+        s_mattingBleedThresholdPercent = Math.Clamp(mattingBleedThresholdPercent, 0, 100);
     }
 
     private readonly HalloweenCheckBox _chkLossless = new();
     private readonly HalloweenComboBox _cmbPngMode = new();
     private readonly HalloweenComboBox _cmbImageOutFormat = new();
+    private readonly HalloweenComboBox _cmbAlphaCutoutMode = new();
+    private readonly HalloweenNumericUpDown _numMattingBleedPercent = new() { Minimum = 0, Maximum = 100, Increment = 5, Value = 30 };
     private readonly HalloweenCheckBox _chkTile = new();
     private readonly HalloweenCheckBox _chkLossy = new();
     private readonly HalloweenCheckBox _chkAiAlpha = new();
+    private readonly HalloweenCheckBox _chkAppendSuffix = new();
     private readonly HalloweenCheckBox _chkSkipExisting = new();
     private readonly HalloweenCheckBox _chkAutoRename = new();
     private readonly HalloweenCheckBox _chkPreserveMeta = new();

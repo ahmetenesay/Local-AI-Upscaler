@@ -11,9 +11,9 @@
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?style=for-the-badge&logo=windows&logoColor=white)](#build-test--msi-installer)
 [![.NET](https://img.shields.io/badge/.NET-11.0-512BD4?style=for-the-badge&logo=dotnet&logoColor=white)](LocalAIUpscaler.csproj)
 [![C#](https://img.shields.io/badge/C%23-14%20%2F%20Unsafe%20SIMD-239120?style=for-the-badge&logo=csharp&logoColor=white)](src/main/cs/SimdMatrix.cs)
-[![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-1.24.4-005CED?style=for-the-badge&logo=onnx&logoColor=white)](src/main/cs/OnnxDirectMlUpscaler.cs)
-[![DirectML](https://img.shields.io/badge/DirectML-NVIDIA%20%7C%20AMD%20%7C%20Intel-0078D4?style=for-the-badge&logo=windows11&logoColor=white)](src/main/cs/DeviceEnumerator.cs)
-[![OpenVINO](https://img.shields.io/badge/Intel_OpenVINO-1.24.1-0071C5?style=for-the-badge&logo=intel&logoColor=white)](src/main/cs/ModelEngine.cs)
+[![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-1.32.0-005CED?style=for-the-badge&logo=onnx&logoColor=white)](src/main/cs/OnnxDirectMlUpscaler.cs)
+[![TensorRT / CUDA](https://img.shields.io/badge/TensorRT_%7C_CUDA-NVIDIA_GPU-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](src/main/cs/DeviceEnumerator.cs)
+[![OpenVINO](https://img.shields.io/badge/Intel_OpenVINO-1.9.0_EP-0071C5?style=for-the-badge&logo=intel&logoColor=white)](src/main/cs/OpenVinoInterop.cs)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-61%20%2F%2010--Bit%20P010LE-007808?style=for-the-badge&logo=ffmpeg&logoColor=white)](src/main/cs/Ffmpeg10BitVideoWriter.cs)
 [![Languages](https://img.shields.io/badge/Languages-25%20Locales-FF8400?style=for-the-badge&logo=googletranslate&logoColor=white)](src/main/languages)
 
@@ -171,7 +171,7 @@ LAIU logs [--open]                # Show rolling log directory (or open in Explo
 LAIU env                          # Inspect active LAIU_* environment variables
 LAIU install-path                 # Write LAIU.cmd shim and register folder in User PATH
 
-LAIU image -i <file> [-o <dir>] [-m <model>] [-s <1-8>] [-b <DirectML|OpenVINO|CPU>] [-d <dev>] [--format auto|png|webp|jpg|tiff|tga] [--lossless|--lossy] [-q <1-100>]
+LAIU image -i <file> [-o <dir>] [-m <model>] [-s <1-8>] [-b <TensorRT|CUDA|OpenVINO|ROCm|QNN|CPU>] [-d <dev>] [--format auto|png|webp|jpg|tiff|tga] [--lossless|--lossy] [-q <1-100>]
 LAIU video -i <file> [-o <dir>] [-m <model>] [-s <1-8>] [--codec libx265|libx264|libaom-av1|h264_nvenc|hevc_nvenc] [--container mp4|mkv|webm] [--crf <0-51>] [--pix-fmt yuv420p10le|yuv420p]
 LAIU audio -i <file> [-o <dir>] [-m <model>] [--sr 48000|96000|192000] [--bits 16|24|28|32] [--format flac|wavpack|wav|alac|mp3|aac|opus] [--no-soxr]
 LAIU batch -i <folder> --type <image|video|audio> [-o <dir>] [-m <model>] [--skip-existing] [--auto-rename]
@@ -185,7 +185,7 @@ CLI flags override environment variables whenever both are supplied:
 | :--- | :--- | :--- |
 | `LAIU_MODEL` | Default ONNX model name match or full path | `"UltraSharp"` |
 | `LAIU_DEVICE` | Default device index or name substring | `"RTX 3060"` |
-| `LAIU_BACKEND` | Default execution provider (`DirectML`, `OpenVINO`, `CPU`) | `"DirectML"` |
+| `LAIU_BACKEND` | Default execution provider (`TensorRT`, `CUDA`, `OpenVINO`, `ROCm`, `QNN`, `CPU`) | `"TensorRT"` |
 | `LAIU_OUTPUT` | Default output folder | `"D:\Upscaled"` |
 | `LAIU_SCALE` | Default scale / interpolation factor (`1–8`) | `"4"` |
 | `LAIU_AUDIO_SR` | Default target sample rate (`48000`, `96000`, `192000`) | `"96000"` |
@@ -242,8 +242,9 @@ dotnet publish LocalAIUpscaler.csproj -c Release -r win-x64 --self-contained tru
 
 | Package / Runtime | Version | Role | Source / Project |
 | :--- | :--- | :--- | :--- |
-| **`Microsoft.ML.OnnxRuntime.DirectML`** | `1.24.4` | DirectX 12 GPU & DirectML NPU ONNX execution | [Microsoft ONNX Runtime](https://github.com/microsoft/onnxruntime) |
-| **`Intel.ML.OnnxRuntime.OpenVino`** | `1.24.1` | Intel CPU / Arc / NPU OpenVINO execution provider | [Intel OpenVINO](https://github.com/intel/openvino) |
+| **`Microsoft.ML.OnnxRuntime.Gpu.Windows`** | `1.32.0` | NVIDIA TensorRT / CUDA & AMD ROCm ONNX execution (`x64`) | [Microsoft ONNX Runtime](https://github.com/microsoft/onnxruntime) |
+| **`Intel.ML.OnnxRuntime.EP.OpenVINO`** | `1.9.0` | Intel CPU / Arc / NPU OpenVINO Plugin EP (`x64`) | [Intel OpenVINO](https://github.com/intel/openvino) |
+| **`Microsoft.ML.OnnxRuntime.QNN`** | `1.24.4` | Qualcomm Hexagon NPU & Adreno GPU (`win-arm64`) | [ONNX Runtime QNN](https://github.com/microsoft/onnxruntime) |
 | **`Vortice.DXGI`** | `3.9.0` | Live DXGI 1.4/1.6 GPU enumeration & VRAM telemetry | [Vortice.Windows](https://github.com/amerkoleci/Vortice.Windows) |
 | **`FFMediaToolkit` + FFmpeg `61`** | `4.8.1` | 10-bit `P010LE` video decode/encode & `libsoxr` 28-bit DSP | [FFMediaToolkit](https://github.com/radek-k/FFMediaToolkit) / [FFmpeg](https://ffmpeg.org/) |
 | **`SixLabors.ImageSharp`** | `3.1.12` | Fast image encode/decode & EXIF/ICC metadata | [ImageSharp](https://github.com/SixLabors/ImageSharp) |

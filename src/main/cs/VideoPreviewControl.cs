@@ -361,11 +361,11 @@ public sealed class VideoPreviewTransportBar : Panel
         _isPlaying = !_isPlaying;
         _btnPlay.IsPlaying = _isPlaying;
 
-        if (_gpuDecoder == null && _wmpHost?.Player != null)
+        if (_gpuDecoder == null && _wmpHost?.Player is { } wmpPlayerObj)
         {
             try
             {
-                dynamic player = _wmpHost.Player;
+                dynamic player = wmpPlayerObj;
                 if (_isPlaying)
                 {
                     player.controls.play();
@@ -547,11 +547,11 @@ public sealed class VideoPreviewTransportBar : Panel
     {
         if (string.IsNullOrEmpty(_currentVideoPath) || _isDragging) return;
 
-        if (_gpuDecoder == null && _wmpHost?.Player != null)
+        if (_gpuDecoder == null && _wmpHost?.Player is { } wmpPlayerObj)
         {
             try
             {
-                dynamic player = _wmpHost.Player;
+                dynamic player = wmpPlayerObj;
                 double curPos = (double)player.controls.currentPosition;
                 double totalDur = (double)(player.currentMedia?.duration ?? 0);
                 if (totalDur > 0)

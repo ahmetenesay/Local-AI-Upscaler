@@ -25,7 +25,7 @@ public sealed class MainForm : Form
     // Device and Model state
     private List<DeviceEnumerator.DeviceInfo> _devices = new();
     private DeviceEnumerator.DeviceInfo? _selectedDevice;
-    private string _selectedBackend = "DirectML";
+    private string _selectedBackend = "TensorRT";
     private string _engineType = "Image";
     private string? _modelPath;
     private string? _loadedBackend;
@@ -664,8 +664,11 @@ public sealed class MainForm : Form
             curY += 30 + 6;
 
             bool isAudioMode = string.Equals(_engineType, "Audio", StringComparison.OrdinalIgnoreCase);
-            _scaleTitleLabel.Visible = !isAudioMode;
-            _scaleSlider.Visible = !isAudioMode;
+            var activeModel = _modelCombo.SelectedItem as ModelItem;
+            bool isRestorationMode = !isAudioMode && ModelCatalog.IsRestorationOrMattingModel(activeModel);
+            bool showScaleControl = !isAudioMode && !isRestorationMode;
+            _scaleTitleLabel.Visible = showScaleControl;
+            _scaleSlider.Visible = showScaleControl;
             _audioParamsLabel.Visible = isAudioMode;
             _audioSampleRateCombo.Visible = isAudioMode;
             _audioBitDepthCombo.Visible = isAudioMode;
@@ -684,7 +687,7 @@ public sealed class MainForm : Form
                 _audioNormalizeCheck.Bounds = new Rectangle(leftX + halfW + 10, curY + 2, w - halfW - 10, 24);
                 curY += 32 + gap;
             }
-            else
+            else if (showScaleControl)
             {
                 _scaleTitleLabel.Location = new Point(leftX, curY);
                 curY += 22;
@@ -871,7 +874,7 @@ public sealed class MainForm : Form
         _modelCombo.SelectedIndexChanged += OnHardwareOrModelSelectionChanged;
         _backendCombo.SelectedIndexChanged += OnHardwareOrModelSelectionChanged;
         _deviceCombo.SelectedIndexChanged += OnHardwareOrModelSelectionChanged;
-        _scaleSlider.ValueChanged += (s, e) => _scaleTitleLabel.Text = Loc.F("main.multiply_factor", _scaleSlider.Value);
+        _scaleSlider.ValueChanged += (s, e) => UpdateScaleTitleLabel();
         _outputDirBtn.Click += OnOutputDirClick;
         _advancedBtn.Click += OnAdvancedOptionsClick;
         _startBtn.Click += OnStartClick;
@@ -942,12 +945,60 @@ public sealed class MainForm : Form
         _suppressReload = true;
 
         _backendCombo.Items.Clear();
-        _backendCombo.Items.Add("DirectML (DX12 - NVIDIA/AMD/Intel)");
-        _backendCombo.Items.Add("OpenVINO (Intel GPU/NPU/CPU)");
-        _backendCombo.SelectedIndex = 0;
+        _backendCombo.ClearDisabledItems();
+
+        bool hasNvidia = _devices.Any(d => d.VendorId == 0x10DE || d.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase));
+        bool hasIntel = _devices.Any(d => d.VendorId == 0x8086 || d.Name.Contains("Intel", StringComparison.OrdinalIgnoreCase));
+        bool hasAmdGpu = _devices.Any(d => (d.DeviceType is DeviceEnumerator.DeviceType.dGPU or DeviceEnumerator.DeviceType.iGPU)
+            && (d.VendorId == 0x1002 || d.Name.Contains("Radeon", StringComparison.OrdinalIgnoreCase) || d.Name.Contains("AMD", StringComparison.OrdinalIgnoreCase)));
+        bool isQualcommArm = System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64
+            || _devices.Any(d => d.VendorId is 0x5143 or 0x4D4F
+                || d.Name.Contains("Qualcomm", StringComparison.OrdinalIgnoreCase)
+                || d.Name.Contains("Hexagon", StringComparison.OrdinalIgnoreCase)
+                || d.Name.Contains("Adreno", StringComparison.OrdinalIgnoreCase)
+                || d.Name.Contains("Snapdragon", StringComparison.OrdinalIgnoreCase));
+
+#if WIN_ARM64
+        bool canTensorRt = false;
+        bool canCuda = false;
+        bool canOpenVino = false;
+        bool canRocm = false;
+        bool canQnn = isQualcommArm;
+#else
+        bool canTensorRt = hasNvidia;
+        bool canCuda = hasNvidia;
+        bool canOpenVino = hasIntel;
+        bool canRocm = hasAmdGpu;
+        bool canQnn = false;
+#endif
+
+        _backendCombo.Items.Add(canTensorRt ? "TensorRT (NVIDIA RTX - En Hızlı)" : "TensorRT (NVIDIA donanımı yok)");
+        _backendCombo.Items.Add(canCuda ? "CUDA (NVIDIA GPU - Sıfır Dikenleşme)" : "CUDA (NVIDIA donanımı yok)");
+        _backendCombo.Items.Add(canOpenVino ? "OpenVINO (Intel GPU/NPU/CPU)" : "OpenVINO (Intel donanımı yok)");
+        _backendCombo.Items.Add(canRocm ? "ROCm (AMD Radeon GPU)" : "ROCm (AMD GPU yok)");
+        _backendCombo.Items.Add(canQnn ? "QNN (Qualcomm Snapdragon NPU/GPU)" : "QNN (ARM64 / Qualcomm yok)");
+
+        _backendCombo.SetItemEnabled(0, canTensorRt);
+        _backendCombo.SetItemEnabled(1, canCuda);
+        _backendCombo.SetItemEnabled(2, canOpenVino);
+        _backendCombo.SetItemEnabled(3, canRocm);
+        _backendCombo.SetItemEnabled(4, canQnn);
+
+        int defaultIdx = canTensorRt ? 0 : (canRocm ? 3 : (canQnn ? 4 : (canOpenVino ? 2 : 0)));
+        string defaultBackend = defaultIdx switch
+        {
+            0 => "TensorRT",
+            1 => "CUDA",
+            3 => "ROCm",
+            4 => "QNN",
+            _ => "OpenVINO"
+        };
+
+        _backendCombo.SelectedIndex = defaultIdx;
+        _selectedBackend = defaultBackend;
 
         _suppressReload = false;
-        UpdateDeviceListForBackend("DirectML");
+        UpdateDeviceListForBackend(defaultBackend);
     }
 
     /// <summary>
@@ -975,6 +1026,27 @@ public sealed class MainForm : Form
         IEnumerable<DeviceEnumerator.DeviceInfo> filteredDevices = backend switch
         {
             "OpenVINO" => GetOpenVinoDevices(),
+            "TensorRT" or "CUDA" => _devices.Any(d => d.VendorId == 0x10DE || d.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase))
+                ? _devices.Where(d => d.VendorId == 0x10DE || d.Name.Contains("NVIDIA", StringComparison.OrdinalIgnoreCase))
+                : _devices,
+            "ROCm" => _devices.Any(d => (d.DeviceType is DeviceEnumerator.DeviceType.dGPU or DeviceEnumerator.DeviceType.iGPU)
+                    && (d.VendorId == 0x1002 || d.Name.Contains("Radeon", StringComparison.OrdinalIgnoreCase) || d.Name.Contains("AMD", StringComparison.OrdinalIgnoreCase)))
+                ? _devices.Where(d => (d.DeviceType is DeviceEnumerator.DeviceType.dGPU or DeviceEnumerator.DeviceType.iGPU)
+                    && (d.VendorId == 0x1002 || d.Name.Contains("Radeon", StringComparison.OrdinalIgnoreCase) || d.Name.Contains("AMD", StringComparison.OrdinalIgnoreCase)))
+                : _devices,
+            "QNN" => _devices.Any(d => d.DeviceType == DeviceEnumerator.DeviceType.NPU
+                    || d.VendorId is 0x5143 or 0x4D4F
+                    || d.Name.Contains("Qualcomm", StringComparison.OrdinalIgnoreCase)
+                    || d.Name.Contains("Hexagon", StringComparison.OrdinalIgnoreCase)
+                    || d.Name.Contains("Adreno", StringComparison.OrdinalIgnoreCase)
+                    || d.Name.Contains("Snapdragon", StringComparison.OrdinalIgnoreCase))
+                ? _devices.Where(d => d.DeviceType == DeviceEnumerator.DeviceType.NPU
+                    || d.VendorId is 0x5143 or 0x4D4F
+                    || d.Name.Contains("Qualcomm", StringComparison.OrdinalIgnoreCase)
+                    || d.Name.Contains("Hexagon", StringComparison.OrdinalIgnoreCase)
+                    || d.Name.Contains("Adreno", StringComparison.OrdinalIgnoreCase)
+                    || d.Name.Contains("Snapdragon", StringComparison.OrdinalIgnoreCase))
+                : _devices,
             _ => _devices
         };
 
@@ -1009,6 +1081,7 @@ public sealed class MainForm : Form
             Environment.CurrentDirectory,
             Path.Combine(AppContext.BaseDirectory, "models"),
             Path.Combine(AppContext.BaseDirectory, "models-onnx"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LocalAIUpscaler", "models-onnx"),
             Path.Combine(Environment.CurrentDirectory, "models-onnx")
         };
 
@@ -1263,8 +1336,11 @@ public sealed class MainForm : Form
 
         string newBackend = _backendCombo.SelectedIndex switch
         {
-            1 => "OpenVINO",
-            _ => "DirectML"
+            1 => "CUDA",
+            2 => "OpenVINO",
+            3 => "ROCm",
+            4 => "QNN",
+            _ => "TensorRT"
         };
 
         // If backend changed, filter the device list for that backend
@@ -1289,7 +1365,38 @@ public sealed class MainForm : Form
             _modelDroprightPanel.UpdateSelectedModel(item);
             _statusLabel.Text = Loc.F("main.status.selected", item.DisplayName);
         }
+        UpdateScaleControlForModel();
         UpdateStartButton();
+    }
+
+    private void UpdateScaleTitleLabel()
+    {
+        var item = _modelCombo.SelectedItem as ModelItem;
+        if (ModelCatalog.IsFrameInterpolationModel(item))
+        {
+            _scaleTitleLabel.Text = string.Equals(Loc.CurrentLanguage, "tr", StringComparison.OrdinalIgnoreCase)
+                ? $"FPS Çarpanı: {_scaleSlider.Value}x"
+                : $"FPS Multiplier: {_scaleSlider.Value}x";
+        }
+        else
+        {
+            _scaleTitleLabel.Text = Loc.F("main.multiply_factor", _scaleSlider.Value);
+        }
+    }
+
+    private void UpdateScaleControlForModel()
+    {
+        var item = _modelCombo.SelectedItem as ModelItem;
+        bool isFps = ModelCatalog.IsFrameInterpolationModel(item);
+        int targetMin = isFps ? 2 : 1;
+        if (_scaleSlider.Minimum != targetMin)
+        {
+            if (_scaleSlider.Value < targetMin)
+                _scaleSlider.Value = targetMin;
+            _scaleSlider.Minimum = targetMin;
+        }
+        UpdateScaleTitleLabel();
+        _adjustSidebarLayout?.Invoke();
     }
 
     private void OnBrowseModelClick(object? sender, EventArgs e)
@@ -1765,7 +1872,7 @@ public sealed class MainForm : Form
         }
 
         Directory.CreateDirectory(_outputDirectory);
-        int scale = Math.Max(1, _scaleSlider.Value);
+        int scale = ModelCatalog.IsRestorationOrMattingModel(_modelCombo.SelectedItem as ModelItem) ? 1 : Math.Max(1, _scaleSlider.Value);
         SaveCurrentSettings();
 
         // Pause open video preview when processing starts (prevent DWM / VRAM contention)
@@ -1996,13 +2103,18 @@ public sealed class MainForm : Form
         });
 
         Bitmap srcClone = (Bitmap)_sourceBitmap.Clone();
-        string outputBase = Path.Combine(
+        string suffixTag = _upscaler.IsMattingModel
+            ? "matting"
+            : (ModelCatalog.IsRestorationOrMattingModel(selectedModel) ? "restored" : $"upscaled_{scale}x");
+        string outputBase = AppSettingsStore.BuildOutputBasePath(
+            _selectedFilePath,
             _outputDirectory!,
-            $"{Path.GetFileNameWithoutExtension(_selectedFilePath)}_upscaled_{scale}x");
+            suffixTag,
+            AdvancedOptionsForm.AppendUpscaledSuffix);
         bool lossless = AdvancedOptionsForm.LosslessCompression;
         bool lossy = AdvancedOptionsForm.LossyCompression;
         int quality = AdvancedOptionsForm.LossyQuality;
-        bool hasAlpha = Image.IsAlphaPixelFormat(srcClone.PixelFormat);
+        bool hasAlpha = Image.IsAlphaPixelFormat(srcClone.PixelFormat) || _upscaler.IsMattingModel;
         string expectedExt = ImageProcessor.ResolveOutputExtension(hasAlpha, lossless, lossy);
         string resolvedTarget = AppSettingsStore.ResolveOutputConflict(
             outputBase + expectedExt,
@@ -2081,9 +2193,11 @@ public sealed class MainForm : Form
         string vidExt = string.IsNullOrWhiteSpace(_encoderSettings.ContainerFormat)
             ? "mp4"
             : _encoderSettings.ContainerFormat.Trim().TrimStart('.').ToLowerInvariant();
-        string desiredOutputPath = Path.Combine(
+        string desiredOutputPath = AppSettingsStore.BuildOutputBasePath(
+            _selectedFilePath,
             _outputDirectory!,
-            $"{Path.GetFileNameWithoutExtension(_selectedFilePath)}_{(isInterp ? $"interp_{scale}x" : $"upscaled_{scale}x")}.{vidExt}");
+            isInterp ? $"interp_{scale}x" : $"upscaled_{scale}x",
+            AdvancedOptionsForm.AppendUpscaledSuffix) + $".{vidExt}";
         string outputPath = AppSettingsStore.ResolveOutputConflict(
             desiredOutputPath,
             AdvancedOptionsForm.SkipExistingFiles,
@@ -2241,9 +2355,11 @@ public sealed class MainForm : Form
         string ext = AudioProcessor.ResolveOutputExtension(audioSettings.OutputFormat);
         int effectiveSr = AudioProcessor.ResolveEffectiveSampleRate(audioSettings.OutputFormat, audioSettings.TargetSampleRate);
         string srTag = effectiveSr >= 192000 ? "192k" : effectiveSr >= 96000 ? "96k" : "48k";
-        string desiredAudioPath = Path.Combine(
+        string desiredAudioPath = AppSettingsStore.BuildOutputBasePath(
+            _selectedFilePath,
             _outputDirectory!,
-            $"{Path.GetFileNameWithoutExtension(_selectedFilePath)}_ai_{srTag}_{audioSettings.BitDepth}bit{ext}");
+            $"ai_{srTag}_{audioSettings.BitDepth}bit",
+            AdvancedOptionsForm.AppendUpscaledSuffix) + ext;
         string outputPath = AppSettingsStore.ResolveOutputConflict(
             desiredAudioPath,
             AdvancedOptionsForm.SkipExistingFiles,
@@ -2338,6 +2454,13 @@ public sealed class MainForm : Form
         _progressBar.Maximum = 1000;
         _progressBar.Value = 20;
 
+        Task<OnnxDirectMlUpscaler.PreparedBatchImage>? prefetchedImageTask = (_engineType == "Image" && files.Count > 0)
+            ? Task.Run(() => OnnxDirectMlUpscaler.PrepareImageForBatch(files[0], _upscaler.IsMattingModel), _cts!.Token)
+            : null;
+        Task? pendingImageSaveTask = null;
+
+        try
+        {
         for (int i = 0; i < files.Count; i++)
         {
             _cts!.Token.ThrowIfCancellationRequested();
@@ -2354,42 +2477,77 @@ public sealed class MainForm : Form
 
             if (_engineType == "Image")
             {
-                string outBase = Path.Combine(targetDir, $"{Path.GetFileNameWithoutExtension(file)}_upscaled_{scale}x");
+                string batchTag = _upscaler.IsMattingModel
+                    ? "matting"
+                    : (ModelCatalog.IsRestorationOrMattingModel(selectedModel) ? "restored" : $"upscaled_{scale}x");
+                string outBase = AppSettingsStore.BuildOutputBasePath(file, targetDir, batchTag, AdvancedOptionsForm.AppendUpscaledSuffix);
                 bool lossless = AdvancedOptionsForm.LosslessCompression;
                 bool lossy = AdvancedOptionsForm.LossyCompression;
                 int quality = AdvancedOptionsForm.LossyQuality;
                 var ct = _cts.Token;
 
-                await CpuTopologyScheduler.RunOnEngineAsync(() =>
-                {
-                    using Bitmap bmp = ImageProcessor.LoadToBitmap(file);
-                    string ext = ImageProcessor.ResolveOutputExtension(Image.IsAlphaPixelFormat(bmp.PixelFormat), lossless, lossy);
-                    string resolved = AppSettingsStore.ResolveOutputConflict(
-                        outBase + ext,
-                        AdvancedOptionsForm.SkipExistingFiles,
-                        AdvancedOptionsForm.AutoRenameOnConflict,
-                        out bool skipItem);
-                    if (skipItem) return;
+                var prepared = prefetchedImageTask != null
+                    ? await prefetchedImageTask
+                    : await Task.Run(() => OnnxDirectMlUpscaler.PrepareImageForBatch(file, _upscaler.IsMattingModel), ct);
+                prefetchedImageTask = (i + 1 < files.Count)
+                    ? Task.Run(() => OnnxDirectMlUpscaler.PrepareImageForBatch(files[i + 1], _upscaler.IsMattingModel), ct)
+                    : null;
 
+                string ext = ImageProcessor.ResolveOutputExtension(prepared.SourceHasAlphaFormat || _upscaler.IsMattingModel, lossless, lossy);
+                string resolved = AppSettingsStore.ResolveOutputConflict(
+                    outBase + ext,
+                    AdvancedOptionsForm.SkipExistingFiles,
+                    AdvancedOptionsForm.AutoRenameOnConflict,
+                    out bool skipItem);
+                if (skipItem)
+                {
+                    prepared.Dispose();
+                }
+                else
+                {
                     string resolvedItemBase = Path.Combine(
                         Path.GetDirectoryName(resolved) ?? targetDir,
                         Path.GetFileNameWithoutExtension(resolved));
-                    using Bitmap upscaled = _upscaler.UpscaleImageTiled(bmp, scale, 0, 0, null, ct, isVideo: false);
-                    ImageProcessor.SaveWithOptions(
-                        upscaled,
-                        resolvedItemBase,
-                        lossless,
-                        lossy,
-                        quality,
-                        file);
-                });
+
+                    OnnxDirectMlUpscaler.RawUpscaledImage rawResult;
+                    try
+                    {
+                        rawResult = await Task.Run(
+                            () => _upscaler.UpscalePreparedImageDeferred(prepared, scale, ct),
+                            ct);
+                    }
+                    catch
+                    {
+                        prepared.Dispose();
+                        throw;
+                    }
+
+                    if (pendingImageSaveTask != null)
+                        await pendingImageSaveTask;
+
+                    string srcFileCapture = file;
+                    pendingImageSaveTask = Task.Run(() =>
+                    {
+                        using (rawResult)
+                        using (Bitmap finalBmp = rawResult.ComposeFinalBitmap())
+                        {
+                            ImageProcessor.SaveWithOptions(
+                                finalBmp,
+                                resolvedItemBase,
+                                lossless,
+                                lossy,
+                                quality,
+                                srcFileCapture);
+                        }
+                    }, ct);
+                }
             }
             else if (_engineType == "Audio" && selectedModel != null && audioSettings != null)
             {
                 string ext = AudioProcessor.ResolveOutputExtension(audioSettings.OutputFormat);
                 int effectiveSr = AudioProcessor.ResolveEffectiveSampleRate(audioSettings.OutputFormat, audioSettings.TargetSampleRate);
                 string srTag = effectiveSr >= 192000 ? "192k" : effectiveSr >= 96000 ? "96k" : "48k";
-                string desiredOut = Path.Combine(targetDir, $"{Path.GetFileNameWithoutExtension(file)}_ai_{srTag}{ext}");
+                string desiredOut = AppSettingsStore.BuildOutputBasePath(file, targetDir, $"ai_{srTag}", AdvancedOptionsForm.AppendUpscaledSuffix) + ext;
                 string outFile = AppSettingsStore.ResolveOutputConflict(
                     desiredOut,
                     AdvancedOptionsForm.SkipExistingFiles,
@@ -2413,7 +2571,7 @@ public sealed class MainForm : Form
                 string vidExt = string.IsNullOrWhiteSpace(_encoderSettings.ContainerFormat)
                     ? "mp4"
                     : _encoderSettings.ContainerFormat.Trim().TrimStart('.').ToLowerInvariant();
-                string desiredOut = Path.Combine(targetDir, $"{Path.GetFileNameWithoutExtension(file)}_upscaled_{scale}x.{vidExt}");
+                string desiredOut = AppSettingsStore.BuildOutputBasePath(file, targetDir, $"upscaled_{scale}x", AdvancedOptionsForm.AppendUpscaledSuffix) + $".{vidExt}";
                 string outFile = AppSettingsStore.ResolveOutputConflict(
                     desiredOut,
                     AdvancedOptionsForm.SkipExistingFiles,
@@ -2430,6 +2588,30 @@ public sealed class MainForm : Form
             _progressTracker.ReportUnit(i + 1);
             _progressBar.Value = _progressTracker.ProgressPermille;
             _statusLabel.Text = _progressTracker.StatusText;
+        }
+
+        if (pendingImageSaveTask != null)
+            await pendingImageSaveTask;
+        }
+        finally
+        {
+            if (prefetchedImageTask != null)
+            {
+                try
+                {
+                    if (prefetchedImageTask.IsCompletedSuccessfully)
+                        prefetchedImageTask.Result.Dispose();
+                    else
+                        _ = prefetchedImageTask.ContinueWith(
+                            t => { if (t.IsCompletedSuccessfully) t.Result.Dispose(); },
+                            TaskScheduler.Default);
+                }
+                catch { }
+            }
+            if (pendingImageSaveTask != null && !pendingImageSaveTask.IsCompleted)
+            {
+                try { await pendingImageSaveTask; } catch { }
+            }
         }
 
         _progressTracker.Complete(Loc.F("main.status.batch_done", files.Count));
@@ -2494,7 +2676,7 @@ public sealed class MainForm : Form
         try
         {
             var device = _selectedDevice ?? _devices.FirstOrDefault() ?? new DeviceEnumerator.DeviceInfo { Name = "CPU", DeviceType = DeviceEnumerator.DeviceType.CPU };
-            int scale = Math.Max(1, _scaleSlider.Value);
+            int scale = ModelCatalog.IsRestorationOrMattingModel(_modelCombo.SelectedItem as ModelItem) ? 1 : Math.Max(1, _scaleSlider.Value);
             string modelPath = selectedModel.FullPath;
             string backend = _selectedBackend;
             var ct = _cts.Token;
@@ -2602,12 +2784,16 @@ public sealed class MainForm : Form
                 s.PreserveMetadata,
                 s.OpenOutputOnFinish,
                 s.ReleaseMemoryAfterFinish,
-                s.PostCompletionPowerAction);
+                s.PostCompletionPowerAction,
+                s.AppendUpscaledSuffix,
+                s.AlphaCutoutMode,
+                s.MattingBleedThresholdPercent);
 
             if (s.Encoder != null)
                 _encoderSettings = AppSettingsStore.ToEncoderSettings(s.Encoder);
 
             _scaleSlider.Value = Math.Clamp(s.ScaleFactor, _scaleSlider.Minimum, _scaleSlider.Maximum);
+            UpdateScaleControlForModel();
 
             if (!string.IsNullOrWhiteSpace(s.OutputDirectory) && Directory.Exists(s.OutputDirectory))
             {
@@ -2639,11 +2825,39 @@ public sealed class MainForm : Form
             _lastVisualModelPath = s.ModelPath;
             _lastAudioModelPath = s.AudioModelPath;
 
-            if (string.Equals(s.Backend, "OpenVINO", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(s.Backend, "TensorRT", StringComparison.OrdinalIgnoreCase))
+            {
+                _backendCombo.SelectedIndex = 0;
+                _selectedBackend = "TensorRT";
+                UpdateDeviceListForBackend("TensorRT");
+                _suppressReload = true;
+            }
+            else if (string.Equals(s.Backend, "CUDA", StringComparison.OrdinalIgnoreCase))
             {
                 _backendCombo.SelectedIndex = 1;
+                _selectedBackend = "CUDA";
+                UpdateDeviceListForBackend("CUDA");
+                _suppressReload = true;
+            }
+            else if (string.Equals(s.Backend, "OpenVINO", StringComparison.OrdinalIgnoreCase))
+            {
+                _backendCombo.SelectedIndex = 2;
                 _selectedBackend = "OpenVINO";
                 UpdateDeviceListForBackend("OpenVINO");
+                _suppressReload = true;
+            }
+            else if (string.Equals(s.Backend, "ROCm", StringComparison.OrdinalIgnoreCase))
+            {
+                _backendCombo.SelectedIndex = 3;
+                _selectedBackend = "ROCm";
+                UpdateDeviceListForBackend("ROCm");
+                _suppressReload = true;
+            }
+            else if (string.Equals(s.Backend, "QNN", StringComparison.OrdinalIgnoreCase))
+            {
+                _backendCombo.SelectedIndex = 4;
+                _selectedBackend = "QNN";
+                UpdateDeviceListForBackend("QNN");
                 _suppressReload = true;
             }
             else if (string.Equals(s.Backend, "CPU", StringComparison.OrdinalIgnoreCase))

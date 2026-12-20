@@ -1150,8 +1150,48 @@ public sealed class HalloweenComboBox : ComboBox
         ItemHeight = 24;
     }
 
+    private readonly HashSet<int> _disabledIndices = new();
+    private int _lastValidSelectedIndex = -1;
+    private bool _revertingDisabled;
+
+    public void SetItemEnabled(int index, bool enabled)
+    {
+        if (enabled) _disabledIndices.Remove(index);
+        else _disabledIndices.Add(index);
+        Invalidate();
+    }
+
+    public bool IsItemEnabled(int index) => !_disabledIndices.Contains(index);
+
+    public void ClearDisabledItems()
+    {
+        _disabledIndices.Clear();
+        _lastValidSelectedIndex = -1;
+        Invalidate();
+    }
+
     protected override void OnSelectedIndexChanged(EventArgs e)
     {
+        if (!_revertingDisabled && SelectedIndex >= 0 && _disabledIndices.Contains(SelectedIndex))
+        {
+            _revertingDisabled = true;
+            try
+            {
+                int fallback = (_lastValidSelectedIndex >= 0 && _lastValidSelectedIndex < Items.Count && !_disabledIndices.Contains(_lastValidSelectedIndex))
+                    ? _lastValidSelectedIndex
+                    : Enumerable.Range(0, Items.Count).FirstOrDefault(i => !_disabledIndices.Contains(i), -1);
+                SelectedIndex = fallback;
+            }
+            finally
+            {
+                _revertingDisabled = false;
+            }
+            return;
+        }
+
+        if (SelectedIndex >= 0 && !_disabledIndices.Contains(SelectedIndex))
+            _lastValidSelectedIndex = SelectedIndex;
+
         base.OnSelectedIndexChanged(e);
         Invalidate();
         Update();
@@ -1344,16 +1384,22 @@ public sealed class HalloweenComboBox : ComboBox
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
         e.Graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         bool isEdit = (e.State & DrawItemState.ComboBoxEdit) == DrawItemState.ComboBoxEdit;
-        bool isSelected = (e.State & DrawItemState.Selected) == DrawItemState.Selected && !isEdit && !_isDropright;
+        bool isDisabled = _disabledIndices.Contains(e.Index);
+        bool isSelected = !isDisabled && (e.State & DrawItemState.Selected) == DrawItemState.Selected && !isEdit && !_isDropright;
 
-        Color bg = isSelected ? HalloweenTheme.WitchPurpleDark : HalloweenTheme.BgCard;
+        Color bg = isDisabled
+            ? Color.FromArgb(24, 24, 30)
+            : (isSelected ? HalloweenTheme.WitchPurpleDark : HalloweenTheme.BgCard);
         using var bgBrush = new SolidBrush(bg);
         e.Graphics.FillRectangle(bgBrush, e.Bounds);
 
         string text = (Items[e.Index] as ModelItem)?.DisplayName
             ?? GetItemText(Items[e.Index])
             ?? string.Empty;
-        using var txtBrush = new SolidBrush(isSelected ? Color.White : HalloweenTheme.TextPrimary);
+        Color fg = isDisabled
+            ? Color.FromArgb(115, 115, 128)
+            : (isSelected ? Color.White : HalloweenTheme.TextPrimary);
+        using var txtBrush = new SolidBrush(fg);
         var textRect = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, e.Bounds.Width - 12, e.Bounds.Height);
         using var fmt = new StringFormat
         {
@@ -2281,7 +2327,7 @@ public sealed class ModelCardControl : Control
         // Line 2: Architecture + Tier/Quality Badge + Model Type label
         string archText = string.IsNullOrEmpty(Model.Architecture) ? Loc.T("model_panel.arch_fallback") : Model.Architecture;
         string tierText = string.IsNullOrEmpty(Model.TierBadge) ? "" : $" • {Model.TierBadge}";
-        string modelTypeTag = Model.ModelType == "Frame Interpolate" ? Loc.T("model_panel.tag_interp") : Loc.T("model_panel.tag_upscale");
+        string modelTypeTag = Model.ModelType == "Frame Interpolate" ? Loc.T("model_panel.tag_interp") : (Model.ModelType == "Matting" ? " • ✂️ Matting" : Loc.T("model_panel.tag_upscale"));
         using var subFont = new Font("Segoe UI", 7.75f, FontStyle.Bold);
         var subRect = new RectangleF(textLeft, rect.Y + 28, rect.Width - 36, 17);
         HalloweenTheme.DrawMixedText(g, $"{archText}{tierText}{modelTypeTag}", subFont, _isSelected ? HalloweenTheme.PumpkinLight : HalloweenTheme.ZombieGreenLight, subRect, StringAlignment.Near, StringAlignment.Center);
@@ -2605,6 +2651,8 @@ public sealed class ModelDroprightPanel : Panel
     private readonly ModelTabButton _tabAll = new();
     private readonly ModelTabButton _tabUpscale = new();
     private readonly ModelTabButton _tabFrameInterp = new();
+    private readonly ModelTabButton _tabRestoration = new();
+    private string _tab3FilterKey = "Restoration";
     private readonly Panel _spotlightCard = new();
     private readonly ExpandAllButton _btnExpandAll = new();
     private readonly Panel _searchPanel = new();
@@ -2683,9 +2731,11 @@ public sealed class ModelDroprightPanel : Panel
         ConfigureTypeTab(_tabAll, Loc.T("model_panel.tab_all"), "All");
         ConfigureTypeTab(_tabUpscale, Loc.T("model_panel.tab_upscale"), "Upscale");
         ConfigureTypeTab(_tabFrameInterp, Loc.T("model_panel.tab_fps"), "Frame Interpolate");
+        ConfigureTypeTab(_tabRestoration, "🧹 Restorasyon", "Restoration");
         _typeTabsPanel.Controls.Add(_tabAll);
         _typeTabsPanel.Controls.Add(_tabUpscale);
         _typeTabsPanel.Controls.Add(_tabFrameInterp);
+        _typeTabsPanel.Controls.Add(_tabRestoration);
         Controls.Add(_typeTabsPanel);
 
         // Selected Model Summary (Spotlight Card)
@@ -2773,6 +2823,7 @@ public sealed class ModelDroprightPanel : Panel
     {
         if (string.Equals(filter, _tab1FilterKey, StringComparison.OrdinalIgnoreCase)) return 1;
         if (string.Equals(filter, _tab2FilterKey, StringComparison.OrdinalIgnoreCase)) return 2;
+        if (string.Equals(filter, _tab3FilterKey, StringComparison.OrdinalIgnoreCase)) return 3;
         return 0;
     }
 
@@ -2844,6 +2895,7 @@ public sealed class ModelDroprightPanel : Panel
                 _tabAll.IsActive = string.Equals(_activeTypeFilter, "All", StringComparison.OrdinalIgnoreCase);
                 _tabUpscale.IsActive = string.Equals(_activeTypeFilter, _tab1FilterKey, StringComparison.OrdinalIgnoreCase);
                 _tabFrameInterp.IsActive = string.Equals(_activeTypeFilter, _tab2FilterKey, StringComparison.OrdinalIgnoreCase);
+                _tabRestoration.IsActive = !_isAudioCatalog && string.Equals(_activeTypeFilter, _tab3FilterKey, StringComparison.OrdinalIgnoreCase);
 
                 _targetTabIndicatorX = tab.Left;
                 _targetTabIndicatorW = tab.Width;
@@ -2935,13 +2987,27 @@ public sealed class ModelDroprightPanel : Panel
         _typeTabsPanel.Location = new Point(contentX, tabsY);
         _typeTabsPanel.Size = new Size(contentW, tabsH);
         int innerW = contentW - 4;
-        int tabW = innerW / 3;
-        _tabAll.Bounds = new Rectangle(2, 2, tabW, tabsH - 4);
-        _tabUpscale.Bounds = new Rectangle(2 + tabW, 2, tabW, tabsH - 4);
-        _tabFrameInterp.Bounds = new Rectangle(2 + tabW * 2, 2, innerW - tabW * 2, tabsH - 4);
+        if (_isAudioCatalog)
+        {
+            _tabRestoration.Visible = false;
+            int tabW = innerW / 3;
+            _tabAll.Bounds = new Rectangle(2, 2, tabW, tabsH - 4);
+            _tabUpscale.Bounds = new Rectangle(2 + tabW, 2, tabW, tabsH - 4);
+            _tabFrameInterp.Bounds = new Rectangle(2 + tabW * 2, 2, innerW - tabW * 2, tabsH - 4);
+        }
+        else
+        {
+            _tabRestoration.Visible = true;
+            int tabW = innerW / 4;
+            _tabAll.Bounds = new Rectangle(2, 2, tabW, tabsH - 4);
+            _tabUpscale.Bounds = new Rectangle(2 + tabW, 2, tabW, tabsH - 4);
+            _tabFrameInterp.Bounds = new Rectangle(2 + tabW * 2, 2, tabW, tabsH - 4);
+            _tabRestoration.Bounds = new Rectangle(2 + tabW * 3, 2, innerW - tabW * 3, tabsH - 4);
+        }
 
         var curTab = string.Equals(_activeTypeFilter, _tab1FilterKey, StringComparison.OrdinalIgnoreCase) ? _tabUpscale
                    : string.Equals(_activeTypeFilter, _tab2FilterKey, StringComparison.OrdinalIgnoreCase) ? _tabFrameInterp
+                   : (!_isAudioCatalog && string.Equals(_activeTypeFilter, _tab3FilterKey, StringComparison.OrdinalIgnoreCase)) ? _tabRestoration
                    : _tabAll;
         _targetTabIndicatorX = _tabIndicatorX = curTab.Left;
         _targetTabIndicatorW = _tabIndicatorW = curTab.Width;
@@ -3108,6 +3174,7 @@ public sealed class ModelDroprightPanel : Panel
             _tab2FilterKey = "Audio Restoration";
             _tabUpscale.Tag = _tab1FilterKey;
             _tabFrameInterp.Tag = _tab2FilterKey;
+            _tabRestoration.Visible = false;
             int synCount = _allModels.Count(m => m.ModelType == "Audio Synthesis");
             int resCount = _allModels.Count(m => m.ModelType == "Audio Restoration");
             _tabAll.TabText = $"🔍 Tümü ({_allModels.Count})";
@@ -3120,20 +3187,27 @@ public sealed class ModelDroprightPanel : Panel
         {
             _tab1FilterKey = "Upscale";
             _tab2FilterKey = "Frame Interpolate";
+            _tab3FilterKey = "Restoration";
             _tabUpscale.Tag = _tab1FilterKey;
             _tabFrameInterp.Tag = _tab2FilterKey;
-            int upCount = _allModels.Count(m => m.ModelType == "Upscale");
+            _tabRestoration.Tag = _tab3FilterKey;
+            _tabRestoration.Visible = true;
+            int restCount = _allModels.Count(ModelCatalog.IsRestorationOrMattingModel);
             int fiCount = _allModels.Count(m => m.ModelType == "Frame Interpolate");
+            int upCount = _allModels.Count(m => m.ModelType == "Upscale" && !ModelCatalog.IsRestorationOrMattingModel(m));
             _tabAll.TabText = $"🔍 Tümü ({_allModels.Count})";
             _tabUpscale.TabText = $"⚖️ Upscale ({upCount})";
             _tabFrameInterp.TabText = $"☁️ FPS ({fiCount})";
-            _searchBox.PlaceholderText = "Model ara (ad, 4x, FP16, Anime, DAT...)";
+            _tabRestoration.TabText = $"🧹 Restorasyon ({restCount})";
+            _searchBox.PlaceholderText = "Model ara (ad, 4x, BiRefNet, SCUNet, DAT...)";
             _lblSubtitle.Text = $"{_allModels.Count} yapay zeka ağı • Tür ve kullanım senaryosuna göre";
         }
 
         _tabAll.IsActive = string.Equals(_activeTypeFilter, "All", StringComparison.OrdinalIgnoreCase);
         _tabUpscale.IsActive = string.Equals(_activeTypeFilter, _tab1FilterKey, StringComparison.OrdinalIgnoreCase);
         _tabFrameInterp.IsActive = string.Equals(_activeTypeFilter, _tab2FilterKey, StringComparison.OrdinalIgnoreCase);
+        _tabRestoration.IsActive = !_isAudioCatalog && string.Equals(_activeTypeFilter, _tab3FilterKey, StringComparison.OrdinalIgnoreCase);
+        UpdateLayout();
         UpdateLayout();
 
         RebuildCatalogUI();
@@ -3254,7 +3328,11 @@ public sealed class ModelDroprightPanel : Panel
     {
         IEnumerable<ModelItem> items = string.Equals(_activeTypeFilter, "All", StringComparison.OrdinalIgnoreCase)
             ? _allModels
-            : _allModels.Where(m => string.Equals(m.ModelType, _activeTypeFilter, StringComparison.OrdinalIgnoreCase));
+            : string.Equals(_activeTypeFilter, "Restoration", StringComparison.OrdinalIgnoreCase)
+                ? _allModels.Where(ModelCatalog.IsRestorationOrMattingModel)
+                : string.Equals(_activeTypeFilter, "Upscale", StringComparison.OrdinalIgnoreCase)
+                    ? _allModels.Where(m => string.Equals(m.ModelType, "Upscale", StringComparison.OrdinalIgnoreCase) && !ModelCatalog.IsRestorationOrMattingModel(m))
+                    : _allModels.Where(m => string.Equals(m.ModelType, _activeTypeFilter, StringComparison.OrdinalIgnoreCase));
 
         if (!string.IsNullOrWhiteSpace(_searchQuery))
         {

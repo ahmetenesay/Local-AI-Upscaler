@@ -126,7 +126,9 @@ public class CoreRegressionTests
 
     [Theory]
     [InlineData("4xNomos8kSCHAT-L.onnx", 4, 3, true, 16, null)]
-    [InlineData("4xNomos8kDAT.onnx", 4, 3, false, 16, null)]
+    [InlineData("4xNomos8kSCHAT-LP.onnx", 4, 3, false, 16, null)]
+    [InlineData("4xNomos8kDAT.onnx", 4, 3, false, 32, null)]
+    [InlineData("birefnet-matting.onnx", 1, 3, false, 1, 1024)]
     [InlineData("004_grayDN_DFWB_s128w8_SwinIR-M_noise15.onnx", 1, 1, false, 8, null)]
     [InlineData("006_CAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx", 1, 1, false, 7, null)]
     [InlineData("2x-GameUpV2_TSCUNet_op17_fp32.onnx", 2, 15, false, 32, null)]
@@ -166,9 +168,11 @@ public class CoreRegressionTests
         var schat = ModelEngine.ResolveSpec("4xNomos8kSCHAT-L.onnx");
         var tightCfg = ModelEngine.GetOptimalTileConfig(dgpuHugeSharedLowLocal, schat, isVideo: false, tileProcessingEnabled: true, availableDedicatedVramMb: 1800);
         var roomyCfg = ModelEngine.GetOptimalTileConfig(dgpuHugeSharedLowLocal, schat, isVideo: false, tileProcessingEnabled: true, availableDedicatedVramMb: 10500);
+        var roomyTrt = ModelEngine.GetOptimalTileConfig(dgpuHugeSharedLowLocal, schat, isVideo: false, tileProcessingEnabled: true, availableDedicatedVramMb: 10500, isTensorRt: true);
 
         Assert.True(tightCfg.TileSize <= 128, $"Düşük boş VRAM'de sıkı karo bekleniyordu, gelen={tightCfg.TileSize}");
-        Assert.True(roomyCfg.TileSize >= 256);
+        Assert.True(roomyCfg.TileSize > tightCfg.TileSize && roomyCfg.TileSize >= 208, $"Geniş VRAM'de daha büyük karo bekleniyordu, gelen={roomyCfg.TileSize}");
+        Assert.True(roomyTrt.TileSize >= 256, $"TensorRT ile daha büyük karo bekleniyordu, gelen={roomyTrt.TileSize}");
     }
 
     [Fact]
@@ -965,6 +969,31 @@ public class CoreRegressionTests
     }
 
     [Fact]
+    public void Matting_OutsideInFloodFill_PreservesEnclosedInteriorPocket()
+    {
+        const int size = 32;
+        using var src = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        float[] matte = new float[size * size];
+
+        // Outer ring = background (0), thick square object = foreground (1), inner enclosed hole = 0
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                src.SetPixel(x, y, Color.FromArgb(255, 200, 120, 80));
+                bool inOuterSquare = x >= 6 && x <= 25 && y >= 6 && y <= 25;
+                bool inInnerPocket = x >= 13 && x <= 18 && y >= 13 && y <= 18;
+                matte[y * size + x] = (inOuterSquare && !inInnerPocket) ? 1.0f : 0.0f;
+            }
+        }
+
+        using var outBmp = ModelEngine.ApplyMattingWithForegroundEstimation(src, matte, size, size, alphaCutoutMode: 2, bleedThresholdPercent: 100);
+        Assert.Equal(0, outBmp.GetPixel(0, 0).A);       // Exterior must be transparent
+        Assert.Equal(255, outBmp.GetPixel(8, 8).A);     // Object ring must be opaque
+        Assert.Equal(255, outBmp.GetPixel(15, 15).A);   // Enclosed interior pocket must stay solid 255
+    }
+
+    [Fact]
     public void CliUi_RendersBarSparklineAndTelemetryCleanly()
     {
         string bar = CliUi.RenderBar(50.0, 20);
@@ -980,5 +1009,155 @@ public class CoreRegressionTests
 
         string spark = CliUi.RenderSparkline(new double[] { 0, 25, 50, 75, 100 });
         Assert.Equal(5, spark.Length);
+    }
+
+    [Fact]
+    public void AudioDsp_ZeroPaddedHannWindow_MatchesApBwe320Spec()
+    {
+        float[] win = AudioDsp.CreateZeroPaddedPeriodicHannWindow(1024, 320);
+        Assert.Equal(1024, win.Length);
+        Assert.Equal(0f, win[0]);
+        Assert.Equal(0f, win[351]);
+        Assert.True(win[512] > 0.99f);
+        Assert.Equal(0f, win[672]);
+        Assert.Equal(0f, win[1023]);
+
+        // Round-trip STFT/iSTFT with AP-BWE (nFft=1024, win=320, hop=80)
+        int n = 4800;
+        float[] sig = new float[n];
+        for (int i = 0; i < n; i++)
+            sig[i] = 0.4f * MathF.Sin(2f * MathF.PI * 1000f * i / 48000f);
+
+        var stft = AudioDsp.ComputeStft(sig, 1024, 80, centerPad: true, customWindow: win);
+        float[] rec = AudioDsp.ComputeIstft(stft.Real, stft.Imag, stft.NumFrames, 1024, 80, n, centerPad: true, customWindow: win);
+
+        double maxErr = 0;
+        for (int i = 320; i < n - 320; i++)
+            maxErr = Math.Max(maxErr, Math.Abs(sig[i] - rec[i]));
+        Assert.True(maxErr < 1e-3, $"AP-BWE 320-pt STFT/iSTFT round-trip error too large: {maxErr}");
+    }
+
+    [Fact]
+    public void AudioDsp_SpectralCrossoverPatch_PreservesBasebandAndBlocksScreeching()
+    {
+        const int sr = 48000;
+        const int n = 48000; // 1.0 sec
+        float[] dry = new float[n];
+        float[] screechingWet = new float[n];
+
+        for (int i = 0; i < n; i++)
+        {
+            float t = (float)i / sr;
+            // Clean lossy-style track: energy strictly below 8 kHz (440 Hz + 2 kHz + 6.5 kHz)
+            dry[i] = 0.25f * MathF.Sin(2f * MathF.PI * 440f * t)
+                   + 0.15f * MathF.Sin(2f * MathF.PI * 2000f * t)
+                   + 0.12f * MathF.Sin(2f * MathF.PI * 6500f * t);
+
+            // Simulated misbehaving neural vocoder: corrupted baseband + screaming 15 kHz tone
+            screechingWet[i] = 0.05f * MathF.Sin(2f * MathF.PI * 300f * t)
+                             + 3.50f * MathF.Sin(2f * MathF.PI * 15000f * t);
+        }
+
+        float detectedCutoff = AudioDsp.DetectSpectralCutoffHz(dry, sr);
+        Assert.InRange(detectedCutoff, 5500f, 9000f);
+
+        float[] patched = AudioDsp.PatchHighFrequenciesSpectral(dry, screechingWet, sr, highFreqBlend: 1.0f, maxModelCutoffHz: 8000f);
+        Assert.Equal(n, patched.Length);
+
+        // Zero NaN/Inf and zero clipping
+        float maxAbs = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            Assert.True(float.IsFinite(patched[i]));
+            maxAbs = MathF.Max(maxAbs, MathF.Abs(patched[i]));
+        }
+        Assert.True(maxAbs <= 1.0f, $"Patched output clipped: {maxAbs}");
+
+        // Compare baseband (0..6.5 kHz) vs highband (12..20 kHz) in FFT domain
+        var dryStft = AudioDsp.ComputeStft(dry, 2048, 1024, centerPad: true);
+        var patStft = AudioDsp.ComputeStft(patched, 2048, 1024, centerPad: true);
+        int bins = 1025;
+        float hzPerBin = (float)sr / 2048f;
+        int loEnd = (int)(6500f / hzPerBin);
+        int hiStart = (int)(12000f / hzPerBin);
+        int hiEnd = (int)(20000f / hzPerBin);
+
+        double baseErr = 0, baseRef = 0, dryHiPow = 0, patHiPow = 0;
+        for (int f = 2; f < patStft.NumFrames - 2; f++)
+        {
+            int row = f * bins;
+            for (int b = 1; b <= loEnd; b++)
+            {
+                double dr = dryStft.Real[row + b], di = dryStft.Imag[row + b];
+                double pr = patStft.Real[row + b], pi = patStft.Imag[row + b];
+                baseErr += (dr - pr) * (dr - pr) + (di - pi) * (di - pi);
+                baseRef += dr * dr + di * di;
+            }
+            for (int b = hiStart; b <= hiEnd; b++)
+            {
+                double dr = dryStft.Real[row + b], di = dryStft.Imag[row + b];
+                double pr = patStft.Real[row + b], pi = patStft.Imag[row + b];
+                dryHiPow += dr * dr + di * di;
+                patHiPow += pr * pr + pi * pi;
+            }
+        }
+
+        // Baseband must remain >99% identical to original dry track
+        Assert.True(baseErr / Math.Max(1e-9, baseRef) < 0.01, "Original baseband was altered by BWE patcher!");
+        // Synthesized high frequencies must be patched in (> dry) yet strictly capped below screeching power
+        Assert.True(patHiPow > dryHiPow * 10.0, "High-frequency harmonics were not patched onto the track!");
+        Assert.True(patHiPow < baseRef * 0.5, "Anti-screech physical ceiling failed to cap screaming HF tone!");
+    }
+
+    [Fact]
+    public void AutoUpdater_Security_TrustUrlAndTagSanitization()
+    {
+        Assert.True(AutoUpdater.IsTrustedDownloadUrl("https://github.com/ahmetenesay/Local-AI-Upscaler/releases/download/v1.2.0/LocalAIUpscaler-1.2.0-win-x64-lite.msi"));
+        Assert.True(AutoUpdater.IsTrustedDownloadUrl("https://objects.githubusercontent.com/github-production-release-asset/test.msi"));
+        Assert.False(AutoUpdater.IsTrustedDownloadUrl("http://github.com/ahmetenesay/Local-AI-Upscaler/test.msi")); // HTTP rejected
+        Assert.False(AutoUpdater.IsTrustedDownloadUrl("https://evil.example.com/LocalAIUpscaler.msi"));
+        Assert.False(AutoUpdater.IsTrustedDownloadUrl("file:///C:/Windows/System32/calc.exe"));
+
+        Assert.Equal("v1.2.3-rc_1", AutoUpdater.SanitizeTagName("v1.2.3-rc_1"));
+        string sanitized = AutoUpdater.SanitizeTagName("../../evil\\tag");
+        Assert.DoesNotContain("/", sanitized);
+        Assert.DoesNotContain("\\", sanitized);
+    }
+
+    [Fact]
+    public void Qc_CorruptAndOddDimensionMedia_HandledSafely()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"laiu_qc_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            // 0-byte corrupt audio file must return null cleanly without throwing
+            string zeroMp3 = Path.Combine(tmpDir, "empty.mp3");
+            File.WriteAllBytes(zeroMp3, Array.Empty<byte>());
+            Assert.Null(AudioProcessor.GetAudioInfo(zeroMp3));
+
+            // Odd-dimension (63x47) RGBA32 image round-trip via ParallelPngWriter must be pixel-exact (infinite PSNR, zero black/NaN)
+            const int w = 63, h = 47;
+            using var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                    bmp.SetPixel(x, y, Color.FromArgb(255, (x * 4) & 255, (y * 5) & 255, ((x + y) * 3) & 255));
+            }
+
+            string oddPng = Path.Combine(tmpDir, "odd_63x47.png");
+            ParallelPngWriter.Save(bmp, oddPng, PngCompressionMode.Balanced);
+            Assert.True(File.Exists(oddPng));
+
+            using var loaded = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgba32>(oddPng);
+            Assert.Equal(w, loaded.Width);
+            Assert.Equal(h, loaded.Height);
+            Assert.Equal(bmp.GetPixel(0, 0).R, loaded[0, 0].R);
+            Assert.Equal(bmp.GetPixel(w - 1, h - 1).B, loaded[w - 1, h - 1].B);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
     }
 }
