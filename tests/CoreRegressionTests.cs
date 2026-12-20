@@ -1009,6 +1009,15 @@ public class CoreRegressionTests
 
         string spark = CliUi.RenderSparkline(new double[] { 0, 25, 50, 75, 100 });
         Assert.Equal(5, spark.Length);
+
+        // Halloween 24-bit TrueColor ANSI theme verification (Witch Purple -> Pumpkin Orange)
+        string coloredBar = CliUi.RenderBar(75.0, 20, forceColor: true);
+        Assert.Contains("\x1b[38;2;138;43;226m", coloredBar); // WitchPurple start
+        Assert.Contains("\x1b[38;2;58;44;78m", coloredBar);   // BorderDark empty track
+        string banner = CliUi.RenderBannerBox("LAIU", "Halloween CLI", width: 40, forceColor: true);
+        Assert.Contains("\x1b[1;38;2;255;132;0m", banner);    // Pumpkin bold title
+        Assert.Contains("╭", banner);
+        Assert.Contains("╰", banner);
     }
 
     [Fact]

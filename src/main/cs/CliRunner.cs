@@ -70,12 +70,14 @@ public static class CliRunner
             Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), noBomUtf8) { AutoFlush = true });
             Console.SetError(new StreamWriter(Console.OpenStandardError(), noBomUtf8) { AutoFlush = true });
             Console.OutputEncoding = noBomUtf8;
+            CliUi.EnableVirtualTerminal();
         }
         catch { }
     }
 
     public static async Task<int> RunAsync(string[] args)
     {
+        CliUi.EnableVirtualTerminal();
         bool quiet = IsEnvTrue("LAIU_QUIET") || HasFlag(args, "--quiet") || HasFlag(args, "-Q");
         bool verbose = HasFlag(args, "--verbose");
         AppLogger.Verbose = verbose;
@@ -101,7 +103,7 @@ public static class CliRunner
         {
             e.Cancel = true;
             cts.Cancel();
-            if (!quiet) Console.Error.WriteLine("\n[İptal] İşlem durduruluyor...");
+            if (!quiet) Console.Error.WriteLine($"\n{CliUi.PumpkinLight("[İptal]", bold: true)} {CliUi.Text("İşlem durduruluyor...")}");
         };
         Console.CancelKeyPress += cancelHandler;
 
@@ -132,16 +134,16 @@ public static class CliRunner
         {
             TelemetryStore.RecordCancelled();
             AppLogger.Warn("CLI operation cancelled.");
-            Console.Error.WriteLine(Loc.T("cli.cancelled"));
+            Console.Error.WriteLine(CliUi.PumpkinLight(Loc.T("cli.cancelled"), bold: true));
             return 130;
         }
         catch (Exception ex)
         {
             TelemetryStore.RecordFailed();
             AppLogger.Error(ex, "CLI error");
-            Console.Error.WriteLine(Loc.F("cli.error", ex.Message));
+            Console.Error.WriteLine(CliUi.Red($"✗ {Loc.F("cli.error", ex.Message)}", bold: true));
             if (HasFlag(args, "--verbose"))
-                Console.Error.WriteLine(ex.ToString());
+                Console.Error.WriteLine(CliUi.Dim(ex.ToString()));
             return 1;
         }
         finally
@@ -160,72 +162,101 @@ public static class CliRunner
 
     private static int UnknownCommand(string cmd)
     {
-        Console.Error.WriteLine(Loc.F("cli.unknown_cmd", cmd));
+        Console.Error.WriteLine(CliUi.Red($"✗ {Loc.F("cli.unknown_cmd", cmd)}", bold: true));
         return 2;
+    }
+
+    private static void WriteStyledHelpBlock(string block)
+    {
+        foreach (string rawLine in block.Replace("\r\n", "\n").Split('\n'))
+        {
+            if (string.IsNullOrWhiteSpace(rawLine))
+            {
+                Console.WriteLine();
+                continue;
+            }
+            // Highlight left command/flag column in Witch Purple Light and description in Ghost White
+            int split = rawLine.IndexOf("  ", Math.Min(rawLine.Length, 4), StringComparison.Ordinal);
+            if (split > 2 && split < rawLine.Length - 2)
+            {
+                string left = rawLine[..split];
+                string right = rawLine[split..];
+                Console.WriteLine($"{CliUi.PurpleLight(left, bold: true)}{CliUi.Text(right)}");
+            }
+            else
+            {
+                Console.WriteLine(CliUi.Text(rawLine));
+            }
+        }
     }
 
     public static void PrintHelp()
     {
+        CliUi.EnableVirtualTerminal();
         string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.0";
-        Console.WriteLine(Loc.F("cli.help.header", ver));
+        string headerText = Loc.F("cli.help.header", ver);
+        Console.WriteLine(CliUi.RenderBannerBox($"LOCAL AI UPSCALER (LAIU) CLI v{ver}", headerText, width: 72));
         Console.WriteLine();
-        Console.WriteLine(Loc.T("cli.help.usage_title"));
-        Console.WriteLine("  LAIU <command> [options]");
-        Console.WriteLine("  LAIU --help | -h | --version | -v");
+        Console.WriteLine(CliUi.Pumpkin(Loc.T("cli.help.usage_title"), bold: true));
+        Console.WriteLine($"  {CliUi.PurpleLight("LAIU", bold: true)} {CliUi.PumpkinLight("<command>")} {CliUi.Dim("[options]")}");
+        Console.WriteLine($"  {CliUi.PurpleLight("LAIU", bold: true)} {CliUi.Dim("--help | -h | --version | -v")}");
         Console.WriteLine();
-        Console.WriteLine(Loc.T("cli.help.commands_title"));
-        Console.WriteLine(Loc.T("cli.help.cmd.image"));
-        Console.WriteLine(Loc.T("cli.help.cmd.video"));
-        Console.WriteLine(Loc.T("cli.help.cmd.audio"));
-        Console.WriteLine(Loc.T("cli.help.cmd.batch"));
-        Console.WriteLine(Loc.T("cli.help.cmd.models"));
-        Console.WriteLine(Loc.T("cli.help.cmd.devices"));
-        Console.WriteLine(Loc.T("cli.help.cmd.info"));
-        Console.WriteLine(Loc.T("cli.help.cmd.telemetry"));
-        Console.WriteLine("  monitor        Canli CPU / RAM / dGPU / iGPU / NPU bellek izleme paneli (--interval 500)");
-        Console.WriteLine(Loc.T("cli.help.cmd.download_models"));
-        Console.WriteLine(Loc.T("cli.help.cmd.logs"));
-        Console.WriteLine(Loc.T("cli.help.cmd.env"));
-        Console.WriteLine(Loc.T("cli.help.cmd.install_path"));
+        Console.WriteLine(CliUi.Pumpkin(Loc.T("cli.help.commands_title"), bold: true));
+        WriteStyledHelpBlock(string.Join('\n', new[]
+        {
+            Loc.T("cli.help.cmd.image"),
+            Loc.T("cli.help.cmd.video"),
+            Loc.T("cli.help.cmd.audio"),
+            Loc.T("cli.help.cmd.batch"),
+            Loc.T("cli.help.cmd.models"),
+            Loc.T("cli.help.cmd.devices"),
+            Loc.T("cli.help.cmd.info"),
+            Loc.T("cli.help.cmd.telemetry"),
+            "  monitor        Canlı CPU / RAM / dGPU / iGPU / NPU bellek izleme paneli (--interval 500)",
+            Loc.T("cli.help.cmd.download_models"),
+            Loc.T("cli.help.cmd.logs"),
+            Loc.T("cli.help.cmd.env"),
+            Loc.T("cli.help.cmd.install_path")
+        }));
         Console.WriteLine();
-        Console.WriteLine(Loc.T("cli.help.common_title"));
-        Console.WriteLine(Loc.T("cli.help.common_body"));
+        Console.WriteLine(CliUi.Pumpkin(Loc.T("cli.help.common_title"), bold: true));
+        WriteStyledHelpBlock(Loc.T("cli.help.common_body"));
         Console.WriteLine();
-        Console.WriteLine(Loc.T("cli.help.image_title"));
-        Console.WriteLine(Loc.T("cli.help.image_body"));
+        Console.WriteLine(CliUi.Pumpkin(Loc.T("cli.help.image_title"), bold: true));
+        WriteStyledHelpBlock(Loc.T("cli.help.image_body"));
         Console.WriteLine();
-        Console.WriteLine(Loc.T("cli.help.video_title"));
-        Console.WriteLine(Loc.T("cli.help.video_body"));
+        Console.WriteLine(CliUi.Pumpkin(Loc.T("cli.help.video_title"), bold: true));
+        WriteStyledHelpBlock(Loc.T("cli.help.video_body"));
         Console.WriteLine();
-        Console.WriteLine(Loc.T("cli.help.audio_title"));
-        Console.WriteLine(Loc.T("cli.help.audio_body"));
+        Console.WriteLine(CliUi.Pumpkin(Loc.T("cli.help.audio_title"), bold: true));
+        WriteStyledHelpBlock(Loc.T("cli.help.audio_body"));
         Console.WriteLine();
-        Console.WriteLine(Loc.T("cli.help.batch_title"));
-        Console.WriteLine(Loc.T("cli.help.batch_body"));
+        Console.WriteLine(CliUi.Pumpkin(Loc.T("cli.help.batch_title"), bold: true));
+        WriteStyledHelpBlock(Loc.T("cli.help.batch_body"));
         Console.WriteLine();
-        Console.WriteLine(Loc.T("cli.help.env_title"));
-        Console.WriteLine(Loc.T("cli.help.env_body"));
+        Console.WriteLine(CliUi.Pumpkin(Loc.T("cli.help.env_title"), bold: true));
+        WriteStyledHelpBlock(Loc.T("cli.help.env_body"));
     }
 
     private static int RunVersion()
     {
         string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
-        Console.WriteLine($"Local AI Upscaler (LAIU) v{ver}");
-        Console.WriteLine($".NET: {Environment.Version} | OS: {RuntimeInformation.OSDescription} | x64: {Environment.Is64BitProcess}");
+        Console.WriteLine(CliUi.RenderBannerBox($"Local AI Upscaler (LAIU) v{ver}", $"Runtime: .NET {Environment.Version} • {(Environment.Is64BitProcess ? "64-bit" : "32-bit")}", width: 68));
+        Console.WriteLine($"{CliUi.Pumpkin("OS  :", bold: true)} {CliUi.Text(RuntimeInformation.OSDescription)}");
         var topo = CpuTopologyScheduler.Topology;
-        Console.WriteLine($"CPU: {(topo.IsHybrid ? $"Hibrit (P={topo.PCoreLogicalCount}, E={topo.ECoreLogicalCount})" : $"{topo.PhysicalCoreCount}P / {topo.LogicalCoreCount}T")}");
-        Console.WriteLine($"SIMD: {SimdMatrix.DescribeMatrix()}");
+        Console.WriteLine($"{CliUi.Pumpkin("CPU :", bold: true)} {CliUi.Text(topo.IsHybrid ? $"Hibrit (P={topo.PCoreLogicalCount}, E={topo.ECoreLogicalCount})" : $"{topo.PhysicalCoreCount}P / {topo.LogicalCoreCount}T")}");
+        Console.WriteLine($"{CliUi.PurpleLight("SIMD:", bold: true)} {CliUi.Text(SimdMatrix.DescribeMatrix())}");
         return 0;
     }
 
     private static int RunDevices()
     {
         var devices = DeviceEnumerator.EnumerateDevices();
-        Console.WriteLine(Loc.F("cli.devices.header", devices.Count));
+        Console.WriteLine(CliUi.Pumpkin(Loc.F("cli.devices.header", devices.Count), bold: true));
         for (int i = 0; i < devices.Count; i++)
         {
             var d = devices[i];
-            Console.WriteLine($"  [{i}] {d.DisplayName}  (DXGI={d.DxgiIndex}, Vendor={d.VendorName}, OV={d.OvDeviceId})");
+            Console.WriteLine($"  {CliUi.PurpleLight($"[{i}]", bold: true)} {CliUi.Text(d.DisplayName, bold: true)}  {CliUi.Dim($"(DXGI={d.DxgiIndex}, Vendor={d.VendorName}, OV={d.OvDeviceId})")}");
         }
         return 0;
     }
@@ -246,14 +277,17 @@ public static class CliRunner
         };
 
         var list = filtered.ToList();
-        Console.WriteLine(Loc.F("cli.models.header", list.Count, typeFilter));
+        Console.WriteLine(CliUi.Pumpkin(Loc.F("cli.models.header", list.Count, typeFilter), bold: true));
         foreach (var m in list)
         {
             string kind = ModelCatalog.IsAudioModel(m.Entry) ? "Ses"
                         : ModelCatalog.IsFrameInterpolationModel(m.Entry) ? "FPS"
                         : string.Equals(m.Entry.ModelType, "Matting", StringComparison.OrdinalIgnoreCase) ? "Matting"
                         : "Görsel/Video";
-            Console.WriteLine($"  [{kind,-12}] {m.Entry.DisplayName,-36} ({m.File})");
+            string kindStyled = kind == "Ses" ? CliUi.Green($"[{kind,-12}]", bold: true)
+                              : kind == "Matting" ? CliUi.PurpleLight($"[{kind,-12}]", bold: true)
+                              : CliUi.PumpkinLight($"[{kind,-12}]", bold: true);
+            Console.WriteLine($"  {kindStyled} {CliUi.Text($"{m.Entry.DisplayName,-36}")} {CliUi.Dim($"({m.File})")}");
         }
         return 0;
     }
