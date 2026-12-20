@@ -788,7 +788,12 @@ public static class CliRunner
         return 0;
     }
 
-    private static async Task<int> RunImageAsync(string[] args, bool quiet, CancellationToken ct)
+    private static async Task<int> RunImageAsync(
+        string[] args,
+        bool quiet,
+        CancellationToken ct,
+        OnnxDirectMlUpscaler? sharedUpscaler = null,
+        string? overrideOutputDir = null)
     {
         string? input = GetOption(args, "--input", "-i");
         if (string.IsNullOrWhiteSpace(input) || !File.Exists(input))
@@ -797,7 +802,8 @@ public static class CliRunner
             return 2;
         }
         input = Path.GetFullPath(input);
-        string outDir = ResolveOutputDir(args, input);
+        string outDir = !string.IsNullOrWhiteSpace(overrideOutputDir) ? overrideOutputDir : ResolveOutputDir(args, input);
+        Directory.CreateDirectory(outDir);
         string modelPath = ResolveModelPath(args, expectAudio: false);
         var device = ResolveDevice(args);
         string backend = ResolveBackend(args);
@@ -816,11 +822,6 @@ public static class CliRunner
 
         ImageProcessor.PreferredOutputFormat = format;
 
-        var sw = Stopwatch.StartNew();
-        using var upscaler = new OnnxDirectMlUpscaler();
-        if (!quiet) Console.WriteLine($"[Görsel] Model yükleniyor: {Path.GetFileName(modelPath)} ({backend} / {device.Name})");
-        upscaler.LoadModel(device, modelPath, backend);
-
         string outBase = AppSettingsStore.BuildOutputBasePath(input, outDir, $"upscaled_{scale}x", AdvancedOptionsForm.AppendUpscaledSuffix);
         string probeExt = format == "auto" ? (lossy ? ".jpg" : ".png") : (format == "jpg" ? ".jpg" : $".{format}");
         string resolved = AppSettingsStore.ResolveOutputConflict(outBase + probeExt, skipExisting, autoRename, out bool skipped);
@@ -832,24 +833,51 @@ public static class CliRunner
         }
         string targetBase = Path.Combine(Path.GetDirectoryName(resolved) ?? outDir, Path.GetFileNameWithoutExtension(resolved));
 
-        using var src = new Bitmap(input);
-        var devicesForImgUi = new[] { device };
-        IProgress<(int currentTile, int totalTiles)>? imgProg = quiet ? null : new Progress<(int cur, int tot)>(p =>
+        var sw = Stopwatch.StartNew();
+        OnnxDirectMlUpscaler? ownedUpscaler = null;
+        try
         {
-            double pct = p.tot > 0 ? p.cur * 100.0 / p.tot : 0;
-            CliUi.WriteProgressLine($"Image {p.cur}/{p.tot}", pct, devicesForImgUi);
-        });
-        using var res = upscaler.UpscaleImageTiled(src, scale, 0, 0, imgProg, ct, isVideo: false);
-        if (!quiet) Console.WriteLine();
-        string saved = ImageProcessor.SaveWithOptions(res, targetBase, lossless, lossy, quality, preserveMeta ? input : null);
-        sw.Stop();
+            OnnxDirectMlUpscaler upscaler;
+            if (sharedUpscaler != null)
+            {
+                upscaler = sharedUpscaler;
+            }
+            else
+            {
+                ownedUpscaler = new OnnxDirectMlUpscaler();
+                if (!quiet) Console.WriteLine($"[Görsel] Model yükleniyor: {Path.GetFileName(modelPath)} ({backend} / {device.Name})");
+                ownedUpscaler.LoadModel(device, modelPath, backend);
+                upscaler = ownedUpscaler;
+            }
 
-        TelemetryStore.RecordImageCompleted(Path.GetFileNameWithoutExtension(modelPath), backend, sw.Elapsed.TotalSeconds);
-        if (!quiet) Console.WriteLine(Loc.F("cli.saved_image", saved, res.Width, res.Height, sw.Elapsed.TotalSeconds));
-        return 0;
+            using var src = new Bitmap(input);
+            var devicesForImgUi = new[] { device };
+            IProgress<(int currentTile, int totalTiles)>? imgProg = quiet ? null : new Progress<(int cur, int tot)>(p =>
+            {
+                double pct = p.tot > 0 ? p.cur * 100.0 / p.tot : 0;
+                CliUi.WriteProgressLine($"Image {p.cur}/{p.tot}", pct, devicesForImgUi);
+            });
+            using var res = upscaler.UpscaleImageTiled(src, scale, 0, 0, imgProg, ct, isVideo: false);
+            if (!quiet) Console.WriteLine();
+            string saved = ImageProcessor.SaveWithOptions(res, targetBase, lossless, lossy, quality, preserveMeta ? input : null);
+            sw.Stop();
+
+            TelemetryStore.RecordImageCompleted(Path.GetFileNameWithoutExtension(modelPath), backend, sw.Elapsed.TotalSeconds);
+            if (!quiet) Console.WriteLine(Loc.F("cli.saved_image", saved, res.Width, res.Height, sw.Elapsed.TotalSeconds));
+            return 0;
+        }
+        finally
+        {
+            ownedUpscaler?.Dispose();
+        }
     }
 
-    private static async Task<int> RunVideoAsync(string[] args, bool quiet, CancellationToken ct)
+    private static async Task<int> RunVideoAsync(
+        string[] args,
+        bool quiet,
+        CancellationToken ct,
+        OnnxDirectMlUpscaler? sharedUpscaler = null,
+        string? overrideOutputDir = null)
     {
         string? input = GetOption(args, "--input", "-i");
         if (string.IsNullOrWhiteSpace(input) || !File.Exists(input))
@@ -858,7 +886,8 @@ public static class CliRunner
             return 2;
         }
         input = Path.GetFullPath(input);
-        string outDir = ResolveOutputDir(args, input);
+        string outDir = !string.IsNullOrWhiteSpace(overrideOutputDir) ? overrideOutputDir : ResolveOutputDir(args, input);
+        Directory.CreateDirectory(outDir);
         string modelPath = ResolveModelPath(args, expectAudio: false);
         var device = ResolveDevice(args);
         string backend = ResolveBackend(args);
@@ -881,39 +910,60 @@ public static class CliRunner
         }
 
         var sw = Stopwatch.StartNew();
-        using var upscaler = new OnnxDirectMlUpscaler();
-        if (!quiet) Console.WriteLine($"[Video] Model yükleniyor: {Path.GetFileName(modelPath)} ({backend} / {device.Name})");
-        upscaler.LoadModel(device, modelPath, backend);
-
-        var vp = new VideoProcessor(upscaler);
-        var vi = vp.GetVideoInfo(input);
-        long totalFrames = vi?.TotalFrames ?? 0;
-        var entry = ModelCatalog.Classify(Path.GetFileName(modelPath), modelPath);
-        bool isInterp = entry.ModelType == "Frame Interpolate";
-
-        var devicesForUi = new[] { device };
-        int lastPct = -1;
-        var prog = new Progress<VideoProcessor.VideoProcessingProgress>(p =>
+        OnnxDirectMlUpscaler? ownedUpscaler = null;
+        try
         {
-            if (quiet) return;
-            int pct = (int)Math.Clamp(p.Percentage, 0, 100);
-            if (pct != lastPct)
+            OnnxDirectMlUpscaler upscaler;
+            if (sharedUpscaler != null)
             {
-                lastPct = pct;
-                CliUi.WriteProgressLine($"Video {p.CurrentFrame}/{p.TotalFrames}", pct, devicesForUi);
+                upscaler = sharedUpscaler;
             }
-        });
+            else
+            {
+                ownedUpscaler = new OnnxDirectMlUpscaler();
+                if (!quiet) Console.WriteLine($"[Video] Model yükleniyor: {Path.GetFileName(modelPath)} ({backend} / {device.Name})");
+                ownedUpscaler.LoadModel(device, modelPath, backend);
+                upscaler = ownedUpscaler;
+            }
 
-        int doneFrames = await vp.UpscaleVideoAsync(input, outPath, scale, 0, 0, encSettings, null, prog, ct);
-        if (!quiet) Console.WriteLine();
-        sw.Stop();
+            var vp = new VideoProcessor(upscaler);
+            var vi = vp.GetVideoInfo(input);
+            long totalFrames = vi?.TotalFrames ?? 0;
+            var entry = ModelCatalog.Classify(Path.GetFileName(modelPath), modelPath);
+            bool isInterp = entry.ModelType == "Frame Interpolate";
 
-        TelemetryStore.RecordVideoCompleted(Path.GetFileNameWithoutExtension(modelPath), backend, sw.Elapsed.TotalSeconds, doneFrames > 0 ? doneFrames : totalFrames, isInterp);
-        if (!quiet) Console.WriteLine(Loc.F("cli.saved_video", outPath, sw.Elapsed.TotalSeconds));
-        return 0;
+            var devicesForUi = new[] { device };
+            int lastPct = -1;
+            var prog = new Progress<VideoProcessor.VideoProcessingProgress>(p =>
+            {
+                if (quiet) return;
+                int pct = (int)Math.Clamp(p.Percentage, 0, 100);
+                if (pct != lastPct)
+                {
+                    lastPct = pct;
+                    CliUi.WriteProgressLine($"Video {p.CurrentFrame}/{p.TotalFrames}", pct, devicesForUi);
+                }
+            });
+
+            int doneFrames = await vp.UpscaleVideoAsync(input, outPath, scale, 0, 0, encSettings, null, prog, ct);
+            if (!quiet) Console.WriteLine();
+            sw.Stop();
+
+            TelemetryStore.RecordVideoCompleted(Path.GetFileNameWithoutExtension(modelPath), backend, sw.Elapsed.TotalSeconds, doneFrames > 0 ? doneFrames : totalFrames, isInterp);
+            if (!quiet) Console.WriteLine(Loc.F("cli.saved_video", outPath, sw.Elapsed.TotalSeconds));
+            return 0;
+        }
+        finally
+        {
+            ownedUpscaler?.Dispose();
+        }
     }
 
-    private static async Task<int> RunAudioAsync(string[] args, bool quiet, CancellationToken ct)
+    private static async Task<int> RunAudioAsync(
+        string[] args,
+        bool quiet,
+        CancellationToken ct,
+        string? overrideOutputDir = null)
     {
         string? input = GetOption(args, "--input", "-i");
         if (string.IsNullOrWhiteSpace(input) || !File.Exists(input))
@@ -922,7 +972,8 @@ public static class CliRunner
             return 2;
         }
         input = Path.GetFullPath(input);
-        string outDir = ResolveOutputDir(args, input);
+        string outDir = !string.IsNullOrWhiteSpace(overrideOutputDir) ? overrideOutputDir : ResolveOutputDir(args, input);
+        Directory.CreateDirectory(outDir);
         string modelPath = ResolveModelPath(args, expectAudio: true);
         var device = ResolveDevice(args);
         string backend = ResolveBackend(args);
@@ -974,6 +1025,69 @@ public static class CliRunner
         return 0;
     }
 
+    public static List<string> CollectBatchFiles(
+        string folder,
+        string mode,
+        bool recursive,
+        IReadOnlyList<string>? excludePatterns = null)
+    {
+        string rootFull = Path.GetFullPath(folder);
+        var files = BatchDirectoryScanner.EnumerateSupportedFiles(rootFull, mode, excludedFiles: null, recursive: recursive);
+        if (excludePatterns == null || excludePatterns.Count == 0)
+            return files;
+
+        var filtered = new List<string>(files.Count);
+        foreach (string f in files)
+        {
+            string fileName = Path.GetFileName(f);
+            string relPath = Path.GetRelativePath(rootFull, f).Replace('\\', '/');
+            bool excluded = false;
+            foreach (string rawPat in excludePatterns)
+            {
+                string pat = rawPat.Trim().Replace('\\', '/');
+                if (string.IsNullOrEmpty(pat)) continue;
+                if (System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pat, fileName, ignoreCase: true)
+                    || System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pat, relPath, ignoreCase: true)
+                    || relPath.Split('/').Any(seg => System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(pat, seg, ignoreCase: true)))
+                {
+                    excluded = true;
+                    break;
+                }
+            }
+            if (!excluded)
+                filtered.Add(f);
+        }
+        return filtered;
+    }
+
+    private static List<string> GetMultiOptionValues(string[] args, params string[] keys)
+    {
+        var values = new List<string>();
+        for (int i = 0; i < args.Length; i++)
+        {
+            foreach (var k in keys)
+            {
+                string? raw = null;
+                if (args[i].Equals(k, StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    raw = args[i + 1];
+                    i++;
+                }
+                else if (args[i].StartsWith(k + "=", StringComparison.OrdinalIgnoreCase))
+                {
+                    raw = args[i].Substring(k.Length + 1);
+                }
+
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    foreach (var part in raw.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+                        values.Add(part.Trim());
+                }
+            }
+        }
+        return values;
+    }
+
     private static async Task<int> RunBatchAsync(string[] args, bool quiet, CancellationToken ct)
     {
         string? folder = GetOption(args, "--input", "-i");
@@ -982,6 +1096,8 @@ public static class CliRunner
             Console.Error.WriteLine("Hata: Geçerli bir girdi klasörü belirtin (-i <klasör>).");
             return 2;
         }
+        folder = Path.GetFullPath(folder);
+
         string typeRaw = (GetOption(args, "--type", "-t") ?? "image").ToLowerInvariant();
         string mode = typeRaw switch
         {
@@ -990,32 +1106,71 @@ public static class CliRunner
             _ => "Image"
         };
 
-        var files = BatchDirectoryScanner.EnumerateSupportedFiles(folder, mode);
+        bool recursive = HasFlag(args, "--recursive", "-r");
+        var excludes = GetMultiOptionValues(args, "--exclude", "-x");
+        var files = CollectBatchFiles(folder, mode, recursive, excludes);
         if (files.Count == 0)
         {
             Console.WriteLine(Loc.T("cli.batch.empty"));
             return 0;
         }
 
-        if (!quiet) Console.WriteLine(Loc.F("cli.batch.start", mode, files.Count));
-        int ok = 0, fail = 0;
-        for (int i = 0; i < files.Count; i++)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (!quiet) Console.WriteLine($"\n[{i + 1}/{files.Count}] {Path.GetFileName(files[i])}");
-            var subArgs = ReplaceInputArg(args.Skip(1).ToArray(), files[i]);
-            int rc = mode switch
-            {
-                "Audio" => await RunAudioAsync(subArgs, quiet, ct),
-                "Video" => await RunVideoAsync(subArgs, quiet, ct),
-                _ => await RunImageAsync(subArgs, quiet, ct)
-            };
-            if (rc == 0) ok++; else fail++;
-        }
+        string? explicitOutRoot = GetOption(args, "--output", "-o") ?? Environment.GetEnvironmentVariable("LAIU_OUTPUT");
+        if (!string.IsNullOrWhiteSpace(explicitOutRoot))
+            explicitOutRoot = Path.GetFullPath(explicitOutRoot);
 
-        TelemetryStore.RecordBatchCompleted();
-        if (!quiet) Console.WriteLine(Loc.F("cli.batch.done", ok, fail));
-        return fail == 0 ? 0 : 1;
+        if (!quiet) Console.WriteLine(CliUi.Pumpkin(Loc.F("cli.batch.start", mode, files.Count), bold: true));
+
+        // Load visual/video ONNX model ONCE for continuous zero-reload batch execution (matches GUI)
+        OnnxDirectMlUpscaler? sharedUpscaler = null;
+        try
+        {
+            if (mode is "Image" or "Video")
+            {
+                string modelPath = ResolveModelPath(args, expectAudio: false);
+                var device = ResolveDevice(args);
+                string backend = ResolveBackend(args);
+                ApplyAdvancedRuntimeOptions(args);
+
+                sharedUpscaler = new OnnxDirectMlUpscaler();
+                if (!quiet) Console.WriteLine(CliUi.PurpleLight($"[Toplu {mode}] Model tek oturum için yükleniyor: {Path.GetFileName(modelPath)} ({backend} / {device.Name})", bold: true));
+                sharedUpscaler.LoadModel(device, modelPath, backend);
+            }
+
+            int ok = 0, fail = 0;
+            for (int i = 0; i < files.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                string file = files[i];
+                if (!quiet) Console.WriteLine($"\n{CliUi.PumpkinLight($"[{i + 1}/{files.Count}]", bold: true)} {CliUi.Text(Path.GetRelativePath(folder, file))}");
+
+                string? fileOutDir = null;
+                if (!string.IsNullOrWhiteSpace(explicitOutRoot))
+                {
+                    string relDir = Path.GetRelativePath(folder, Path.GetDirectoryName(file) ?? folder);
+                    fileOutDir = (recursive && relDir != "." && !string.IsNullOrEmpty(relDir))
+                        ? Path.Combine(explicitOutRoot, relDir)
+                        : explicitOutRoot;
+                }
+
+                var subArgs = ReplaceInputArg(args.Skip(1).ToArray(), file);
+                int rc = mode switch
+                {
+                    "Audio" => await RunAudioAsync(subArgs, quiet, ct, fileOutDir),
+                    "Video" => await RunVideoAsync(subArgs, quiet, ct, sharedUpscaler, fileOutDir),
+                    _ => await RunImageAsync(subArgs, quiet, ct, sharedUpscaler, fileOutDir)
+                };
+                if (rc == 0) ok++; else fail++;
+            }
+
+            TelemetryStore.RecordBatchCompleted();
+            if (!quiet) Console.WriteLine(CliUi.Green(Loc.F("cli.batch.done", ok, fail), bold: true));
+            return fail == 0 ? 0 : 1;
+        }
+        finally
+        {
+            sharedUpscaler?.Dispose();
+        }
     }
 
     // ==================== HELPER PARSERS ====================

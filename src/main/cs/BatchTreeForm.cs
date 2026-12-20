@@ -19,7 +19,8 @@ public static class BatchDirectoryScanner
     public static List<string> EnumerateSupportedFiles(
         string rootFolder,
         string engineType,
-        IReadOnlySet<string>? excludedFiles = null)
+        IReadOnlySet<string>? excludedFiles = null,
+        bool recursive = true)
     {
         if (string.IsNullOrWhiteSpace(rootFolder) || !Directory.Exists(rootFolder))
             return new List<string>();
@@ -27,7 +28,7 @@ public static class BatchDirectoryScanner
         var extSet = new HashSet<string>(GetExtensionsForEngine(engineType), StringComparer.OrdinalIgnoreCase);
         var opts = new EnumerationOptions
         {
-            RecurseSubdirectories = true,
+            RecurseSubdirectories = recursive,
             IgnoreInaccessible = true,
             AttributesToSkip = FileAttributes.System | FileAttributes.Hidden
         };

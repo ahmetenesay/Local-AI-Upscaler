@@ -1242,4 +1242,37 @@ public class CoreRegressionTests
             ImageProcessor.PngMode = prevPng;
         }
     }
+
+    [Fact]
+    public void CliRunner_BatchCollectFiles_RespectsRecursiveAndExcludeWildcards()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"laiu_batch_cli_{Guid.NewGuid():N}");
+        string subKeep = Path.Combine(root, "keep_sub");
+        string subDraft = Path.Combine(root, "drafts");
+        Directory.CreateDirectory(subKeep);
+        Directory.CreateDirectory(subDraft);
+        try
+        {
+            File.WriteAllBytes(Path.Combine(root, "a.png"), new byte[] { 1 });
+            File.WriteAllBytes(Path.Combine(root, "a_thumb.png"), new byte[] { 1 });
+            File.WriteAllBytes(Path.Combine(subKeep, "b.jpg"), new byte[] { 1 });
+            File.WriteAllBytes(Path.Combine(subDraft, "c.png"), new byte[] { 1 });
+
+            // Non-recursive: only root files (a.png, a_thumb.png)
+            var topOnly = CliRunner.CollectBatchFiles(root, "Image", recursive: false);
+            Assert.Equal(2, topOnly.Count);
+
+            // Recursive with wildcard exclusions: skips *_thumb* and drafts folder
+            var filtered = CliRunner.CollectBatchFiles(root, "Image", recursive: true, new[] { "*_thumb*", "drafts" });
+            Assert.Equal(2, filtered.Count);
+            Assert.Contains(filtered, f => f.EndsWith("a.png", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(filtered, f => f.EndsWith("b.jpg", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(filtered, f => f.Contains("thumb", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(filtered, f => f.Contains("drafts", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+        }
+    }
 }
