@@ -1,0 +1,910 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local AI Upscaler (LAIU) — 100% Offline Image, Video & Audio AI Engine</title>
+  <meta name="description" content="High-performance 100% local AI upscaling, 10-bit video super-resolution, RIFE frame interpolation, BiRefNet alpha matting, and 48/96/192 kHz audio bandwidth extension for Windows (x64 & ARM64)." />
+  <link rel="icon" href="favicon.ico" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&family=League+Spartan:wght@700;800;900&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg-deep: #0A090D;
+      --bg-panel: #0F0D14;
+      --bg-card: #181422;
+      --bg-card-hover: #241D34;
+      --border-dark: #3A2C4E;
+      --border-glow: #B450FF;
+      --pumpkin: #FF8400;
+      --pumpkin-light: #FFA834;
+      --pumpkin-dark: #CC6200;
+      --purple: #8A2BE2;
+      --purple-light: #BC6CFF;
+      --zombie-green: #2ECC71;
+      --blood-red: #FF505A;
+      --text-primary: #F2EEF8;
+      --text-secondary: #B6AEC6;
+      --text-dim: #7C748E;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      background:
+        radial-gradient(1200px 600px at 15% -10%, rgba(138, 43, 226, 0.22), transparent 60%),
+        radial-gradient(900px 500px at 88% 5%, rgba(255, 132, 0, 0.16), transparent 55%),
+        var(--bg-deep);
+      color: var(--text-primary);
+      font-family: 'Inter', system-ui, -apple-system, Segoe UI, sans-serif;
+      line-height: 1.6;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    h1, h2, h3, .brand-title {
+      font-family: 'League Spartan', 'Inter', sans-serif;
+      letter-spacing: -0.02em;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    .container {
+      width: 100%;
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Navbar */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(10, 9, 13, 0.82);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid rgba(58, 44, 78, 0.7);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 70px;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand img {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      box-shadow: 0 0 18px rgba(138, 43, 226, 0.45);
+    }
+    .brand-title {
+      font-size: 1.25rem;
+      font-weight: 900;
+      background: linear-gradient(90deg, var(--pumpkin-light), var(--purple-light));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      font-size: 0.92rem;
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+    .nav-links a:hover { color: var(--pumpkin-light); }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .lang-btn {
+      background: var(--bg-card);
+      border: 1px solid var(--border-dark);
+      color: var(--text-primary);
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 0.82rem;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .lang-btn:hover { border-color: var(--purple-light); color: var(--pumpkin-light); }
+
+    /* Hero */
+    .hero {
+      padding: 82px 0 64px;
+      text-align: center;
+    }
+    .badge-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      background: rgba(24, 20, 34, 0.9);
+      border: 1px solid var(--border-dark);
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 0.84rem;
+      color: var(--text-secondary);
+      margin-bottom: 24px;
+    }
+    .badge-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--zombie-green);
+      box-shadow: 0 0 10px var(--zombie-green);
+    }
+    .version-pill {
+      color: var(--pumpkin-light);
+      font-family: 'JetBrains Mono', monospace;
+      font-weight: 700;
+    }
+
+    .hero h1 {
+      font-size: clamp(2.5rem, 5.6vw, 4.4rem);
+      font-weight: 900;
+      line-height: 1.06;
+      margin-bottom: 18px;
+    }
+    .gradient-text {
+      background: linear-gradient(95deg, var(--pumpkin) 0%, var(--pumpkin-light) 42%, var(--purple-light) 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .hero p.lead {
+      max-width: 760px;
+      margin: 0 auto 36px;
+      font-size: 1.12rem;
+      color: var(--text-secondary);
+    }
+
+    /* Download CTA cards */
+    .cta-grid {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 15px 26px;
+      border-radius: 14px;
+      font-weight: 700;
+      font-size: 0.98rem;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: transform 0.18s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+    }
+    .btn:hover { transform: translateY(-2px); }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--purple) 0%, var(--pumpkin) 100%);
+      color: #fff;
+      box-shadow: 0 10px 30px rgba(138, 43, 226, 0.35);
+    }
+    .btn-primary:hover {
+      box-shadow: 0 14px 36px rgba(255, 132, 0, 0.42);
+    }
+    .btn-secondary {
+      background: var(--bg-card);
+      border-color: var(--border-dark);
+      color: var(--text-primary);
+    }
+    .btn-secondary:hover {
+      border-color: var(--purple-light);
+      background: var(--bg-card-hover);
+    }
+    .btn-meta {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.78rem;
+      opacity: 0.85;
+      font-weight: 600;
+    }
+    .recommended-tag {
+      background: rgba(46, 204, 113, 0.18);
+      color: var(--zombie-green);
+      border: 1px solid rgba(46, 204, 113, 0.45);
+      font-size: 0.7rem;
+      padding: 2px 7px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .sha-bar {
+      max-width: 780px;
+      margin: 14px auto 34px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.76rem;
+      color: var(--text-dim);
+      word-break: break-all;
+    }
+    .sha-bar code {
+      color: var(--purple-light);
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 10px;
+    }
+    .chip {
+      background: rgba(24, 20, 34, 0.85);
+      border: 1px solid var(--border-dark);
+      color: var(--text-secondary);
+      padding: 6px 13px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      font-family: 'JetBrains Mono', monospace;
+    }
+    .chip strong { color: var(--pumpkin-light); }
+
+    /* Sections */
+    section { padding: 64px 0; }
+    .section-head {
+      text-align: center;
+      max-width: 720px;
+      margin: 0 auto 42px;
+    }
+    .section-kicker {
+      color: var(--pumpkin);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.82rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+      margin-bottom: 8px;
+    }
+    .section-head h2 {
+      font-size: clamp(1.9rem, 3.6vw, 2.7rem);
+      font-weight: 800;
+      margin-bottom: 10px;
+    }
+    .section-head p { color: var(--text-secondary); }
+
+    /* 3-Engine Cards */
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 22px;
+    }
+    .card {
+      background: linear-gradient(180deg, rgba(24, 20, 34, 0.96), rgba(15, 13, 20, 0.98));
+      border: 1px solid var(--border-dark);
+      border-radius: 18px;
+      padding: 26px;
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }
+    .card:hover {
+      border-color: var(--purple-light);
+      transform: translateY(-3px);
+    }
+    .card-icon {
+      width: 46px;
+      height: 46px;
+      border-radius: 12px;
+      display: grid;
+      place-items: center;
+      font-size: 1.45rem;
+      margin-bottom: 16px;
+      background: linear-gradient(135deg, rgba(138, 43, 226, 0.26), rgba(255, 132, 0, 0.22));
+      border: 1px solid rgba(188, 108, 255, 0.35);
+    }
+    .card h3 {
+      font-size: 1.35rem;
+      margin-bottom: 10px;
+      color: var(--pumpkin-light);
+    }
+    .card p {
+      color: var(--text-secondary);
+      font-size: 0.94rem;
+      margin-bottom: 14px;
+    }
+    .feat-list {
+      list-style: none;
+      display: grid;
+      gap: 8px;
+      font-size: 0.88rem;
+      color: var(--text-primary);
+    }
+    .feat-list li::before {
+      content: "▸ ";
+      color: var(--purple-light);
+      font-weight: 700;
+    }
+
+    /* Halloween CLI Preview */
+    .terminal-wrap {
+      background: #0B0910;
+      border: 1px solid var(--purple);
+      border-radius: 18px;
+      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.55), 0 0 32px rgba(138, 43, 226, 0.18);
+      overflow: hidden;
+      max-width: 960px;
+      margin: 0 auto;
+    }
+    .terminal-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 18px;
+      background: #151120;
+      border-bottom: 1px solid var(--border-dark);
+    }
+    .term-dots { display: flex; gap: 8px; }
+    .term-dots span {
+      width: 12px; height: 12px; border-radius: 50%;
+    }
+    .term-title {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.82rem;
+      color: var(--text-secondary);
+    }
+    .copy-btn {
+      background: rgba(138, 43, 226, 0.22);
+      border: 1px solid var(--purple-light);
+      color: var(--text-primary);
+      padding: 5px 12px;
+      border-radius: 8px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.76rem;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: var(--purple); }
+    .terminal-body {
+      padding: 22px 24px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.86rem;
+      line-height: 1.65;
+      overflow-x: auto;
+      white-space: pre;
+    }
+    .t-purple { color: #BC6CFF; }
+    .t-border { color: #8A2BE2; }
+    .t-orange { color: #FF8400; font-weight: 700; }
+    .t-amber { color: #FFA834; }
+    .t-green { color: #2ECC71; font-weight: 700; }
+    .t-dim { color: #7C748E; }
+    .t-bar {
+      background: linear-gradient(90deg, #8A2BE2, #FF8400);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      font-weight: 700;
+    }
+
+    /* Hardware Table */
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--bg-card);
+      border: 1px solid var(--border-dark);
+      border-radius: 16px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.92rem;
+    }
+    th, td {
+      padding: 15px 20px;
+      text-align: left;
+      border-bottom: 1px solid rgba(58, 44, 78, 0.65);
+    }
+    th {
+      background: rgba(138, 43, 226, 0.14);
+      color: var(--pumpkin-light);
+      font-family: 'League Spartan', sans-serif;
+      font-size: 1rem;
+      letter-spacing: 0.01em;
+    }
+    tr:last-child td { border-bottom: none; }
+    td code {
+      font-family: 'JetBrains Mono', monospace;
+      background: rgba(138, 43, 226, 0.16);
+      color: var(--purple-light);
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 0.82rem;
+    }
+
+    /* Steps */
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 20px;
+    }
+    .step-num {
+      display: inline-flex;
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(135deg, var(--purple), var(--pumpkin));
+      font-family: 'JetBrains Mono', monospace;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border-dark);
+      padding: 36px 0 48px;
+      color: var(--text-dim);
+      font-size: 0.88rem;
+    }
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .footer-links {
+      display: flex;
+      gap: 20px;
+    }
+    .footer-links a:hover { color: var(--pumpkin-light); }
+
+    @media (max-width: 760px) {
+      .nav-links { display: none; }
+      .hero { padding-top: 52px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a href="#" class="brand">
+        <img src="assets/icon.png" alt="Local AI Upscaler Logo" />
+        <span class="brand-title">Local AI Upscaler</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#engines" data-i18n="nav.engines">Engines</a>
+        <a href="#cli" data-i18n="nav.cli">LAIU CLI</a>
+        <a href="#hardware" data-i18n="nav.hardware">Hardware</a>
+        <a href="#install" data-i18n="nav.install">Install</a>
+        <a href="https://github.com/ahmetenesay/Local-AI-Upscaler" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="langToggle" class="lang-btn" type="button">TR / EN</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- HERO -->
+    <section class="hero">
+      <div class="container">
+        <div class="badge-row">
+          <span class="badge-dot"></span>
+          <span data-i18n="hero.badge">100% Local &amp; Private • Zero Cloud Fees</span>
+          <span class="version-pill" id="verBadge">v1.2.0</span>
+        </div>
+
+        <h1>
+          <span data-i18n="hero.title1">Next-Gen Local AI</span><br />
+          <span class="gradient-text" data-i18n="hero.title2">Image, Video &amp; Audio Engine</span>
+        </h1>
+
+        <p class="lead" data-i18n="hero.lead">
+          Native .NET 11 Windows desktop &amp; CLI studio powered by TensorRT, CUDA, OpenVINO, ROCm &amp; QNN.
+          Zero-OOM dynamic VRAM auto-tiling, true 10-bit video pipelines, BiRefNet matting, and 48/96/192 kHz neural audio synthesis.
+        </p>
+
+        <div class="cta-grid">
+          <a id="dlX64" class="btn btn-primary" href="https://github.com/ahmetenesay/Local-AI-Upscaler/releases/download/v1.2.0/LocalAIUpscaler-1.2.0-win-x64-lite.msi">
+            <span>⬇</span>
+            <span data-i18n="hero.dl_x64">Download for Windows (x64)</span>
+            <span id="sizeX64" class="btn-meta">117.9 MB</span>
+            <span id="recX64" class="recommended-tag" style="display:none;" data-i18n="hero.rec">Recommended</span>
+          </a>
+
+          <a id="dlArm64" class="btn btn-secondary" href="https://github.com/ahmetenesay/Local-AI-Upscaler/releases/download/v1.2.0/LocalAIUpscaler-1.2.0-win-arm64-lite.msi">
+            <span>⬇</span>
+            <span data-i18n="hero.dl_arm64">Windows ARM64 (Snapdragon)</span>
+            <span id="sizeArm64" class="btn-meta">129.9 MB</span>
+            <span id="recArm64" class="recommended-tag" style="display:none;" data-i18n="hero.rec">Recommended</span>
+          </a>
+        </div>
+
+        <div class="cta-grid" style="margin-bottom: 10px;">
+          <a class="btn btn-secondary" style="padding:10px 18px;font-size:0.86rem;" href="https://github.com/ahmetenesay/Local-AI-Upscaler/releases" target="_blank" rel="noopener" data-i18n="hero.releases">All Releases</a>
+          <a class="btn btn-secondary" style="padding:10px 18px;font-size:0.86rem;" href="https://huggingface.co/chiretallyn/Local-AI-Upscaler-Models" target="_blank" rel="noopener" data-i18n="hero.hf">HuggingFace Models</a>
+          <a class="btn btn-secondary" style="padding:10px 18px;font-size:0.86rem;" href="https://github.com/ahmetenesay/Local-AI-Upscaler" target="_blank" rel="noopener">GitHub Repo</a>
+        </div>
+
+        <div class="sha-bar" id="shaInfo">
+          SHA-256 (x64): <code id="shaX64">168e6d24fa43e323bf007379ae2ae034cdbbd47608460667e5bce7b9d09206f2</code>
+        </div>
+
+        <div class="chip-row">
+          <span class="chip"><strong>TensorRT</strong> &amp; CUDA</span>
+          <span class="chip"><strong>OpenVINO</strong> + Level Zero</span>
+          <span class="chip"><strong>ROCm</strong> (AMD)</span>
+          <span class="chip"><strong>QNN</strong> (Hexagon NPU)</span>
+          <span class="chip"><strong>AVX2 / NEON</strong> SIMD</span>
+          <span class="chip"><strong>25</strong> Languages</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3 ENGINES -->
+    <section id="engines">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker" data-i18n="engines.kicker">TRI-ENGINE ARCHITECTURE</div>
+          <h2 data-i18n="engines.title">One Studio. Three AI Pipelines.</h2>
+          <p data-i18n="engines.sub">Engineered for maximum GPU saturation without spilling into system RAM.</p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <div class="card-icon">🖼️</div>
+            <h3 data-i18n="eng.img.title">Image Upscaler &amp; Matting</h3>
+            <p data-i18n="eng.img.desc">Dynamic VRAM Auto-Tiler keeps your GPU pinned flat near 99% while blocking shared-RAM paging.</p>
+            <ul class="feat-list">
+              <li data-i18n="eng.img.f1">4xNomos8kSCHAT-LP, SwinIR, RealWebPhoto, UltraSharp, SPAN</li>
+              <li data-i18n="eng.img.f2">BiRefNet Morphological Alpha Matting (preserves enclosed pockets)</li>
+              <li data-i18n="eng.img.f3">Multi-core Parallel PNG, WebP, TIFF, TGA &amp; EXIF/ICC preservation</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">🎬</div>
+            <h3 data-i18n="eng.vid.title">10-Bit Video &amp; RIFE FPS</h3>
+            <p data-i18n="eng.vid.desc">Zero-Bitmap raw memory pipeline preserves full FP16/FP32 tonal precision all the way to the encoder.</p>
+            <ul class="feat-list">
+              <li data-i18n="eng.vid.f1">True 10-bit Tensor → RGBA64LE → P010LE / YUV420P10LE</li>
+              <li data-i18n="eng.vid.f2">D3D11VA Hardware GPU Preview &amp; 1-click Live AI Split Preview</li>
+              <li data-i18n="eng.vid.f3">RIFE v4.26 / v4.9 with Scene-Cut protection &amp; Checkpoint Resume</li>
+            </ul>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">🎵</div>
+            <h3 data-i18n="eng.aud.title">48 kHz AI + 96/192 kHz Audio</h3>
+            <p data-i18n="eng.aud.desc">Re-synthesizes missing high frequencies in lossy MP3/OGG/AAC tracks while keeping the original baseband untouched.</p>
+            <ul class="feat-list">
+              <li data-i18n="eng.aud.f1">Zero-phase Spectral BWE Patching + anti-screech physical ceiling</li>
+              <li data-i18n="eng.aud.f2">AP-BWE, MossFormer2 SR, VoiceFixer, FlowField + BigVGAN, Hush</li>
+              <li data-i18n="eng.aud.f3">FFmpeg libsoxr 28-bit VHQ 96/192 kHz mastering (FLAC/WavPack/WAV)</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- CLI PREVIEW -->
+    <section id="cli">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker" data-i18n="cli.kicker">HALLOWEEN TRUECOLOR TERMINAL</div>
+          <h2 data-i18n="cli.title">Full Power via LAIU CLI</h2>
+          <p data-i18n="cli.sub">Automate batch jobs, inspect media, download models, and monitor dGPU/iGPU/NPU/RAM live from PowerShell 5.1 &amp; 7+.</p>
+        </div>
+
+        <div class="terminal-wrap">
+          <div class="terminal-bar">
+            <div class="term-dots">
+              <span style="background:#FF505A;"></span>
+              <span style="background:#FFA834;"></span>
+              <span style="background:#2ECC71;"></span>
+            </div>
+            <span class="term-title">Windows Terminal — PowerShell (LAIU CLI)</span>
+            <button id="copyCli" class="copy-btn" type="button" data-i18n="cli.copy">Copy Commands</button>
+          </div>
+          <div class="terminal-body"><span class="t-dim">PS C:\&gt;</span> <span class="t-purple">LAIU</span> <span class="t-amber">image</span> <span class="t-dim">-i</span> photo.png <span class="t-dim">-m</span> 4xNomos8kSCHAT-LP <span class="t-dim">-b</span> TensorRT
+<span class="t-amber">⠋</span> <span class="t-orange">Image 1/1     </span> <span class="t-purple">[</span><span class="t-bar">██████████████████████</span><span class="t-purple">]</span> <span class="t-green">100.0%</span>  <span class="t-purple">CPU</span>  14% <span class="t-dim">│</span> <span class="t-purple">RAM</span> 14.2/31.4 GB <span class="t-dim">│</span> <span class="t-orange">dGPU</span> <span class="t-amber">11,420/11,520 MB</span>
+<span class="t-green">✓ Saved:</span> photo_upscaled_4x.png (7680×4320) • 2.4s
+
+<span class="t-dim">PS C:\&gt;</span> <span class="t-purple">LAIU</span> <span class="t-amber">monitor</span>
+<span class="t-border">╭────────────────────────────────────────────────────────────────────╮</span>
+<span class="t-border">│</span> <span class="t-amber">⠹</span> <span class="t-orange">LOCAL AI UPSCALER (LAIU)</span> <span class="t-dim">—</span> <span class="t-purple">LIVE MONITOR</span>         <span class="t-dim">[Ctrl+C to exit]</span> <span class="t-border">│</span>
+<span class="t-border">├────────────────────────────────────────────────────────────────────┤</span>
+<span class="t-border">│</span> <span class="t-orange">CPU  </span> <span class="t-purple">[</span><span class="t-bar">█████</span><span class="t-dim">░░░░░░░░░░░░░</span><span class="t-purple">]</span>  28.4%  <span class="t-purple">▁▂▃▄▅▃▂▃▄▃</span>                       <span class="t-border">│</span>
+<span class="t-border">│</span> <span class="t-purple">RAM  </span> <span class="t-purple">[</span><span class="t-bar">████████</span><span class="t-dim">░░░░░░░░░░</span><span class="t-purple">]</span>  45.0%  14.1/31.4 GB <span class="t-dim">(App 412 MB)</span>       <span class="t-border">│</span>
+<span class="t-border">│</span> <span class="t-orange">[dGPU]</span> NVIDIA <span class="t-purple">[</span><span class="t-bar">█████████████</span><span class="t-dim">░</span><span class="t-purple">]</span>  94%  <span class="t-amber">10,890/11,520 MB</span> <span class="t-dim">(Sh:0)</span>      <span class="t-border">│</span>
+<span class="t-border">│</span> <span class="t-green">[NPU ]</span> Intel(R) AI Boost  <span class="t-dim">(Shared RAM: 14.1/31.4 GB)</span>               <span class="t-border">│</span>
+<span class="t-border">╰────────────────────────────────────────────────────────────────────╯</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- HARDWARE MATRIX -->
+    <section id="hardware">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker" data-i18n="hw.kicker">MULTI-VENDOR ACCELERATION</div>
+          <h2 data-i18n="hw.title">Native Hardware Support Matrix</h2>
+          <p data-i18n="hw.sub">Automatically detects discrete GPUs, integrated GPUs, NPUs, and hybrid P+E CPU topologies.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="hw.th1">Vendor / Platform</th>
+                <th data-i18n="hw.th2">Execution Provider</th>
+                <th data-i18n="hw.th3">Key Capabilities</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>NVIDIA GeForce / RTX</strong></td>
+                <td><code>TensorRT</code> <code>CUDA</code></td>
+                <td data-i18n="hw.nv">FP16/FP32 engine cache in %LOCALAPPDATA%, OrtIoBinding zero-copy GPU memory, DXGI VRAM guard</td>
+              </tr>
+              <tr>
+                <td><strong>Intel Arc / iGPU / AI Boost NPU</strong></td>
+                <td><code>OpenVINO</code> <code>Level Zero</code></td>
+                <td data-i18n="hw.intel">Intel GPU &amp; NPU plugin EP with Level Zero dedicated/shared memory telemetry</td>
+              </tr>
+              <tr>
+                <td><strong>AMD Radeon</strong></td>
+                <td><code>ROCm</code></td>
+                <td data-i18n="hw.amd">Direct ROCm execution provider with DXGI VRAM budget monitoring</td>
+              </tr>
+              <tr>
+                <td><strong>Qualcomm Snapdragon X (ARM64)</strong></td>
+                <td><code>QNN</code> (Hexagon NPU / Adreno)</td>
+                <td data-i18n="hw.qnn">Native Windows-on-ARM64 MSI with burst-mode Hexagon HTP NPU &amp; Adreno GPU acceleration</td>
+              </tr>
+              <tr>
+                <td><strong>Hybrid P+E &amp; ARM64 CPUs</strong></td>
+                <td><code>AVX2/FMA</code> <code>NEON</code></td>
+                <td data-i18n="hw.cpu">Smart-width SIMD matrix (128/256/512-bit) &amp; isolated E-Core UI / P+E Engine workpools</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- INSTALL STEPS -->
+    <section id="install">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker" data-i18n="inst.kicker">ZERO-FRICTION SETUP</div>
+          <h2 data-i18n="inst.title">Up &amp; Running in 3 Steps</h2>
+          <p data-i18n="inst.sub">Lightweight MSI installer with SHA-256 verified HuggingFace model &amp; runtime sync and built-in AutoUpdater.</p>
+        </div>
+
+        <div class="steps">
+          <div class="card">
+            <div class="step-num">1</div>
+            <h3 data-i18n="inst.s1.t">Run the Lite MSI</h3>
+            <p data-i18n="inst.s1.d">Install the ~118 MB Windows x64 or ARM64 MSI. System PATH for <code>LAIU</code> CLI and shortcuts are configured automatically.</p>
+          </div>
+          <div class="card">
+            <div class="step-num">2</div>
+            <h3 data-i18n="inst.s2.t">Auto-Sync Models &amp; DLLs</h3>
+            <p data-i18n="inst.s2.d">Upon completion, the installer launches <code>LAIU download-models</code> to fetch SHA-256 verified ONNX models and <code>laiu_binaries.tar.zst</code> from HuggingFace.</p>
+          </div>
+          <div class="card">
+            <div class="step-num">3</div>
+            <h3 data-i18n="inst.s3.t">Create &amp; Auto-Update</h3>
+            <p data-i18n="inst.s3.d">Launch the Halloween GUI or run <code>LAIU</code> from PowerShell. Future releases update in-place via GitHub Releases while preserving your settings.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>© 2026 Local AI Upscaler (LAIU) • MIT License</div>
+      <div class="footer-links">
+        <a href="https://github.com/ahmetenesay/Local-AI-Upscaler" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/ahmetenesay/Local-AI-Upscaler/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://huggingface.co/chiretallyn/Local-AI-Upscaler-Models" target="_blank" rel="noopener">HuggingFace</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const i18n = {
+      en: {
+        "nav.engines": "Engines",
+        "nav.cli": "LAIU CLI",
+        "nav.hardware": "Hardware",
+        "nav.install": "Install",
+        "hero.badge": "100% Local & Private • Zero Cloud Fees",
+        "hero.title1": "Next-Gen Local AI",
+        "hero.title2": "Image, Video & Audio Engine",
+        "hero.lead": "Native .NET 11 Windows desktop & CLI studio powered by TensorRT, CUDA, OpenVINO, ROCm & QNN. Zero-OOM dynamic VRAM auto-tiling, true 10-bit video pipelines, BiRefNet matting, and 48/96/192 kHz neural audio synthesis.",
+        "hero.dl_x64": "Download for Windows (x64)",
+        "hero.dl_arm64": "Windows ARM64 (Snapdragon)",
+        "hero.rec": "Recommended",
+        "hero.releases": "All Releases",
+        "hero.hf": "HuggingFace Models",
+        "engines.kicker": "TRI-ENGINE ARCHITECTURE",
+        "engines.title": "One Studio. Three AI Pipelines.",
+        "engines.sub": "Engineered for maximum GPU saturation without spilling into system RAM.",
+        "eng.img.title": "Image Upscaler & Matting",
+        "eng.img.desc": "Dynamic VRAM Auto-Tiler keeps your GPU pinned flat near 99% while blocking shared-RAM paging.",
+        "eng.img.f1": "4xNomos8kSCHAT-LP, SwinIR, RealWebPhoto, UltraSharp, SPAN",
+        "eng.img.f2": "BiRefNet Morphological Alpha Matting (preserves enclosed pockets)",
+        "eng.img.f3": "Multi-core Parallel PNG, WebP, TIFF, TGA & EXIF/ICC preservation",
+        "eng.vid.title": "10-Bit Video & RIFE FPS",
+        "eng.vid.desc": "Zero-Bitmap raw memory pipeline preserves full FP16/FP32 tonal precision all the way to the encoder.",
+        "eng.vid.f1": "True 10-bit Tensor → RGBA64LE → P010LE / YUV420P10LE",
+        "eng.vid.f2": "D3D11VA Hardware GPU Preview & 1-click Live AI Split Preview",
+        "eng.vid.f3": "RIFE v4.26 / v4.9 with Scene-Cut protection & Checkpoint Resume",
+        "eng.aud.title": "48 kHz AI + 96/192 kHz Audio",
+        "eng.aud.desc": "Re-synthesizes missing high frequencies in lossy MP3/OGG/AAC tracks while keeping the original baseband untouched.",
+        "eng.aud.f1": "Zero-phase Spectral BWE Patching + anti-screech physical ceiling",
+        "eng.aud.f2": "AP-BWE, MossFormer2 SR, VoiceFixer, FlowField + BigVGAN, Hush",
+        "eng.aud.f3": "FFmpeg libsoxr 28-bit VHQ 96/192 kHz mastering (FLAC/WavPack/WAV)",
+        "cli.kicker": "HALLOWEEN TRUECOLOR TERMINAL",
+        "cli.title": "Full Power via LAIU CLI",
+        "cli.sub": "Automate batch jobs, inspect media, download models, and monitor dGPU/iGPU/NPU/RAM live from PowerShell 5.1 & 7+.",
+        "cli.copy": "Copy Commands",
+        "hw.kicker": "MULTI-VENDOR ACCELERATION",
+        "hw.title": "Native Hardware Support Matrix",
+        "hw.sub": "Automatically detects discrete GPUs, integrated GPUs, NPUs, and hybrid P+E CPU topologies.",
+        "hw.th1": "Vendor / Platform",
+        "hw.th2": "Execution Provider",
+        "hw.th3": "Key Capabilities",
+        "hw.nv": "FP16/FP32 engine cache in %LOCALAPPDATA%, OrtIoBinding zero-copy GPU memory, DXGI VRAM guard",
+        "hw.intel": "Intel GPU & NPU plugin EP with Level Zero dedicated/shared memory telemetry",
+        "hw.amd": "Direct ROCm execution provider with DXGI VRAM budget monitoring",
+        "hw.qnn": "Native Windows-on-ARM64 MSI with burst-mode Hexagon HTP NPU & Adreno GPU acceleration",
+        "hw.cpu": "Smart-width SIMD matrix (128/256/512-bit) & isolated E-Core UI / P+E Engine workpools",
+        "inst.kicker": "ZERO-FRICTION SETUP",
+        "inst.title": "Up & Running in 3 Steps",
+        "inst.sub": "Lightweight MSI installer with SHA-256 verified HuggingFace model & runtime sync and built-in AutoUpdater.",
+        "inst.s1.t": "Run the Lite MSI",
+        "inst.s1.d": "Install the ~118 MB Windows x64 or ARM64 MSI. System PATH for LAIU CLI and shortcuts are configured automatically.",
+        "inst.s2.t": "Auto-Sync Models & DLLs",
+        "inst.s2.d": "Upon completion, the installer launches LAIU download-models to fetch SHA-256 verified ONNX models and laiu_binaries.tar.zst from HuggingFace.",
+        "inst.s3.t": "Create & Auto-Update",
+        "inst.s3.d": "Launch the Halloween GUI or run LAIU from PowerShell. Future releases update in-place via GitHub Releases while preserving your settings."
+      },
+      tr: {
+        "nav.engines": "Motorlar",
+        "nav.cli": "LAIU CLI",
+        "nav.hardware": "Donanım",
+        "nav.install": "Kurulum",
+        "hero.badge": "%100 Yerel ve Gizli • Bulut Ücreti Yok",
+        "hero.title1": "Yeni Nesil Yerel Yapay Zeka",
+        "hero.title2": "Görsel, Video ve Ses Motoru",
+        "hero.lead": "TensorRT, CUDA, OpenVINO, ROCm ve QNN destekli yerel .NET 11 Windows masaüstü & CLI stüdyosu. RAM'e taşmayan dinamik VRAM Auto-Tiler, gerçek 10-bit video hattı, BiRefNet matting ve 48/96/192 kHz ses sentezi.",
+        "hero.dl_x64": "Windows (x64) İndir",
+        "hero.dl_arm64": "Windows ARM64 (Snapdragon)",
+        "hero.rec": "Önerilen",
+        "hero.releases": "Tüm Sürümler",
+        "hero.hf": "HuggingFace Modelleri",
+        "engines.kicker": "ÜÇLÜ MOTOR MİMARİSİ",
+        "engines.title": "Tek Stüdyo. Üç Yapay Zeka Hattı.",
+        "engines.sub": "Sistem RAM'ine taşmadan GPU'yu maksimum verimde doldurmak için tasarlandı.",
+        "eng.img.title": "Görsel Büyütme & Matting",
+        "eng.img.desc": "Dinamik VRAM Auto-Tiler, paylaşımlı RAM'e taşmayı önleyerek GPU'yu kararlı şekilde %99'a yakın tutar.",
+        "eng.img.f1": "4xNomos8kSCHAT-LP, SwinIR, RealWebPhoto, UltraSharp, SPAN",
+        "eng.img.f2": "BiRefNet Morfolojik Alpha Matting (kapalı iç boşlukları korur)",
+        "eng.img.f3": "Çok çekirdekli Paralel PNG, WebP, TIFF, TGA ve EXIF/ICC koruması",
+        "eng.vid.title": "10-Bit Video & RIFE FPS",
+        "eng.vid.desc": "Sıfır-Bitmap ham bellek hattı, modelin FP16/FP32 ton hassasiyetini doğrudan kodlayıcıya taşır.",
+        "eng.vid.f1": "Gerçek 10-bit Tensor → RGBA64LE → P010LE / YUV420P10LE",
+        "eng.vid.f2": "D3D11VA GPU Video Önizleme ve tek tık Canlı AI Karşılaştırma",
+        "eng.vid.f3": "Sahne kesimi korumalı RIFE v4.26 / v4.9 ve kaldığı yerden devam",
+        "eng.aud.title": "48 kHz AI + 96/192 kHz Ses",
+        "eng.aud.desc": "Kayıplı MP3/OGG/AAC dosyalardaki eksik üst frekansları orijinal ana parçaya dokunmadan yeniden sentezler.",
+        "eng.aud.f1": "Sıfır-faz Spektral BWE Yamama + anti-screech fiziksel tavan",
+        "eng.aud.f2": "AP-BWE, MossFormer2 SR, VoiceFixer, FlowField + BigVGAN, Hush",
+        "eng.aud.f3": "FFmpeg libsoxr 28-bit VHQ 96/192 kHz mastering (FLAC/WavPack/WAV)",
+        "cli.kicker": "HALLOWEEN TRUECOLOR TERMİNAL",
+        "cli.title": "LAIU CLI ile Tam Kontrol",
+        "cli.sub": "PowerShell 5.1 ve 7+ üzerinden toplu işlem, medya analizi, model indirme ve canlı dGPU/iGPU/NPU/RAM izleme.",
+        "cli.copy": "Komutları Kopyala",
+        "hw.kicker": "ÇOKLU DONANIM HIZLANDIRMA",
+        "hw.title": "Yerel Donanım Destek Matrisi",
+        "hw.sub": "Harici GPU, dahili GPU, NPU ve hibrit P+E çekirdek topolojilerini otomatik algılar.",
+        "hw.th1": "Üretici / Platform",
+        "hw.th2": "Yürütme Sağlayıcısı",
+        "hw.th3": "Temel Yetenekler",
+        "hw.nv": "%LOCALAPPDATA% TRT motor önbelleği, OrtIoBinding sıfır kopyalı GPU belleği, DXGI VRAM koruması",
+        "hw.intel": "Level Zero adanmış/paylaşımlı bellek telemetrisi ile Intel GPU ve NPU Plugin EP",
+        "hw.amd": "DXGI VRAM bütçe takibiyle doğrudan AMD ROCm yürütme sağlayıcısı",
+        "hw.qnn": "Burst modlu Hexagon HTP NPU ve Adreno GPU destekli yerel Windows-on-ARM64 MSI",
+        "hw.cpu": "Akıllı genişlikli SIMD matrisi (128/256/512-bit) ve izole E-Core GUI / P+E Motor havuzları",
+        "inst.kicker": "ZAHMETSİZ KURULUM",
+        "inst.title": "3 Adımda Kullanıma Hazır",
+        "inst.sub": "SHA-256 doğrulamalı HuggingFace model/ikili eşitleme ve yerleşik AutoUpdater ile hafif MSI kurulumu.",
+        "inst.s1.t": "Lite MSI Kurulumunu Çalıştır",
+        "inst.s1.d": "~118 MB Windows x64 veya ARM64 MSI paketini kur. LAIU CLI için sistem PATH kaydı ve kısayollar otomatik eklenir.",
+        "inst.s2.t": "Modeller ve DLL'ler Otomatik İner",
+        "inst.s2.d": "Kurulum bitiminde LAIU download-models otomatik çalışarak HuggingFace'den SHA-256 doğrulamalı ONNX modelleri ve laiu_binaries.tar.zst arşivini indirir.",
+        "inst.s3.t": "Üret ve Otomatik Güncelle",
+        "inst.s3.d": "Halloween arayüzünü veya PowerShell'den LAIU komutunu başlat. Yeni sürümler GitHub Releases üzerinden ayarlarını koruyarak güncellenir."
+      }
+    };
+
+    let currentLang = (navigator.language || "en").toLowerCase().startsWith("tr") ? "tr" : "en";
+    function applyLang(lang) {
+      currentLang = lang;
+      document.documentElement.lang = lang;
+      const dict = i18n[lang];
+      document.querySelectorAll("[data-i18n]").forEach(el => {
+        const key = el.getAttribute("data-i18n");
+        if (dict[key]) el.textContent = dict[key];
+      });
+      document.getElementById("langToggle").textContent = lang === "tr" ? "EN" : "TR";
+    }
+    document.getElementById("langToggle").addEventListener("click", () => {
+      applyLang(currentLang === "tr" ? "en" : "tr");
+    });
+    applyLang(currentLang);
+
+    // Copy CLI commands
+    document.getElementById("copyCli").addEventListener("click", async (e) => {
+      const text = "LAIU image -i photo.png -m 4xNomos8kSCHAT-LP -b TensorRT\nLAIU monitor";
+      try {
+        await navigator.clipboard.writeText(text);
+        const btn = e.currentTarget;
+        const old = btn.textContent;
+        btn.textContent = currentLang === "tr" ? "✓ Kopyalandı" : "✓ Copied";
+        setTimeout(() => btn.textContent = old, 1800);
+      } catch {}
+    });
+
+    // Detect architecture (x64 vs arm64) to highlight recommended installer
+    (async () => {
+      try {
+        if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+          const ua = await navigator.userAgentData.getHighEntropyValues(["architecture"]);
+          if (ua.architecture && ua.architecture.toLowerCase().includes("arm")) {
+            document.getElementById("recArm64").style.display = "inline-block";
+          } else {
+            document.getElementById("recX64").style.display = "inline-block";
+          }
+        } else {
+          document.getElementById("recX64").style.display = "inline-block";
+        }
+      } catch {
+        document.getElementById("recX64").style.display = "inline-block";
+      }
+    })();
+
+    // Sync latest release version, sizes, download URLs & SHA-256 live from GitHub Releases API
+    (async () => {
+      try {
+        const res = await fetch("https://api.github.com/repos/ahmetenesay/Local-AI-Upscaler/releases/latest", {
+          headers: { "Accept": "application/vnd.github+json" }
+        });
+        if (!res.ok) return;
+        const rel = await res.json();
+        if (rel.tag_name) document.getElementById("verBadge").textContent = rel.tag_name;
+        if (!Array.isArray(rel.assets)) return;
+
+        for (const a of rel.assets) {
+          const name = (a.name || "").toLowerCase();
+          const mb = (a.size / (1024 * 1024)).toFixed(1) + " MB";
+          if (name.endsWith(".msi") && name.includes("x64")) {
+            document.getElementById("dlX64").href = a.browser_download_url;
+            document.getElementById("sizeX64").textContent = mb;
+            if (a.digest) {
+              document.getElementById("shaX64").textContent = a.digest.replace(/^sha256:/i, "");
+            }
+          } else if (name.endsWith(".msi") && name.includes("arm64")) {
+            document.getElementById("dlArm64").href = a.browser_download_url;
+            document.getElementById("sizeArm64").textContent = mb;
+          }
+        }
+      } catch {}
+    })();
+  </script>
+</body>
+</html>
