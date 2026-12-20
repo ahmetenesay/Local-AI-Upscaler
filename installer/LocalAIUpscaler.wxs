@@ -51,6 +51,23 @@
       <ComponentRef Id="DesktopShortcutComponent" />
     </Feature>
 
+    <Feature Id="DownloadAssetsFeature"
+             Title="Download AI Models &amp; Runtimes (HuggingFace)"
+             Description="Automatically downloads ONNX models and laiu_binaries.tar.zst runtime DLLs from HuggingFace (chiretallyn/Local-AI-Upscaler-Models) after installation."
+             Level="1" />
+
+    <CustomAction Id="LaunchModelDownloader"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]LocalAIUpscaler.exe&quot; download-models"
+                  Execute="immediate"
+                  Return="asyncNoWait" />
+
+    <InstallExecuteSequence>
+      <Custom Action="LaunchModelDownloader"
+              After="InstallFinalize"
+              Condition="&amp;DownloadAssetsFeature=3 AND NOT REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
     <ComponentGroup Id="PublishedFiles" Directory="INSTALLFOLDER">
       <Files Include="$(var.PublishDir)\**" />
     </ComponentGroup>

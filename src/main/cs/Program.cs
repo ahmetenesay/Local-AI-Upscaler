@@ -123,10 +123,16 @@ static class Program
             // Strictly lock native DLL resolution to the app's own binaries folder
             // (do NOT pull DLLs from system-installed CUDA/cuDNN/TensorRT SDKs).
             string localBin = Path.Combine(AppContext.BaseDirectory, "binaries");
+            string userBin = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "LocalAIUpscaler",
+                "binaries");
             string srcBin = Path.Combine(Environment.CurrentDirectory, "src", "main", "binaries");
-            string? targetBin = Directory.Exists(localBin)
+            string? targetBin = Directory.Exists(localBin) && Directory.EnumerateFiles(localBin, "*.dll").Any()
                 ? localBin
-                : (Directory.Exists(srcBin) ? srcBin : null);
+                : (Directory.Exists(userBin) && Directory.EnumerateFiles(userBin, "*.dll").Any()
+                    ? userBin
+                    : (Directory.Exists(localBin) ? localBin : (Directory.Exists(srcBin) ? srcBin : null)));
 
             string curPath = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Process) ?? string.Empty;
             var filteredParts = curPath
