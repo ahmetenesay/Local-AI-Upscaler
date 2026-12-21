@@ -2947,6 +2947,7 @@ public static class ModelEngine
         byte[] srcAlpha = new byte[count];
         bool srcHasAlphaFmt = Image.IsAlphaPixelFormat(source.PixelFormat);
         bool srcHasSemi = false;
+        int srcZeroCount = 0;
 
         using (var argb = source.PixelFormat == PixelFormat.Format32bppArgb
             ? (Bitmap)source.Clone()
@@ -2970,7 +2971,8 @@ public static class ModelEngine
                             rArr[idx] = row[x * 4 + 2];
                             byte sa = srcHasAlphaFmt ? row[x * 4 + 3] : (byte)255;
                             srcAlpha[idx] = sa;
-                            if (sa > 0 && sa < 255) srcHasSemi = true;
+                            if (sa == 0) srcZeroCount++;
+                            else if (sa < 255) srcHasSemi = true;
                         }
                     }
                 }
@@ -2980,6 +2982,7 @@ public static class ModelEngine
                 argb.UnlockBits(data);
             }
         }
+        bool hasExistingCutoutAlpha = srcHasAlphaFmt && srcZeroCount >= count * 0.02;
 
         // 1) Bilinearly resample the high-res BiRefNet matte onto source dimensions
         float[] alpha = new float[count];
@@ -3010,8 +3013,8 @@ public static class ModelEngine
                 float bot = a01 + (a11 - a01) * wx;
                 float m = top + (bot - top) * wy;
 
-                // Respect already-transparent source pixels (srcAlpha == 0 stays 0)
-                if (srcHasAlphaFmt && srcAlpha[outRow + x] == 0)
+                // Respect already-transparent source pixels and strip near-invisible alpha debris (A < 24)
+                if (srcHasAlphaFmt && (srcAlpha[outRow + x] == 0 || (hasExistingCutoutAlpha && srcAlpha[outRow + x] < 24)))
                     m = 0f;
 
                 alpha[outRow + x] = Math.Clamp(m, 0f, 1f);
@@ -3424,21 +3427,108 @@ public static class ModelEngine
             }
         }
 
+        // When the source PNG already contains a real transparent background (e.g. game sprites, icons, cutouts):
+        // 1) NEVER resurrect srcAlpha < 24 pixels back to opaque black (fixes barrier D-windows, hanging_sign chains,
+        //    breeze_rod swirl pockets, and kills A=5..23 neon green/blue/cyan edge specks).
+        // 2) NEVER allow BiRefNet to eat out solid opaque interior pixels (srcAlpha >= 250, fixes glowstone_dust bite).
+        if (hasExistingCutoutAlpha)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (srcAlpha[i] < 24)
+                {
+                    finalAlpha[i] = 0;
+                    isExterior[i] = true;
+                }
+                else if (srcAlpha[i] >= 250)
+                {
+                    finalAlpha[i] = 255;
+                    isExterior[i] = false;
+                }
+            }
+        }
+
+        // Compute strict boundary band (within 4px of any transparent pixel OR semi-transparent source pixel).
+        // Deep solid interior pixels MUST NEVER be modified by foreground color estimation (eliminates 32x32 square
+        // patch artifacts on dark objects such as black_cushion.png).
+        bool[] nearBoundary = new bool[count];
+        {
+            int[] bQ = new int[count];
+            short[] bDist = new short[count];
+            Array.Fill(bDist, short.MaxValue);
+            int bh = 0, bt = 0;
+            for (int y = 0; y < h; y++)
+            {
+                int row = y * w;
+                for (int x = 0; x < w; x++)
+                {
+                    int idx = row + x;
+                    if (finalAlpha[idx] == 0)
+                    {
+                        bDist[idx] = 0;
+                        bool touchesOpaque = (x > 0 && finalAlpha[idx - 1] != 0)
+                                          || (x + 1 < w && finalAlpha[idx + 1] != 0)
+                                          || (y > 0 && finalAlpha[idx - w] != 0)
+                                          || (y + 1 < h && finalAlpha[idx + w] != 0);
+                        if (touchesOpaque)
+                            bQ[bt++] = idx;
+                    }
+                    else if (srcHasAlphaFmt && srcAlpha[idx] < 245)
+                    {
+                        nearBoundary[idx] = true;
+                    }
+                }
+            }
+            const short maxRimRadius = 4;
+            while (bh < bt)
+            {
+                int cur = bQ[bh++];
+                short nd = (short)(bDist[cur] + 1);
+                if (nd > maxRimRadius) continue;
+                int cx = cur % w, cy = cur / w;
+                void PushRim(int nIdx)
+                {
+                    if (finalAlpha[nIdx] != 0 && bDist[nIdx] > nd)
+                    {
+                        bDist[nIdx] = nd;
+                        nearBoundary[nIdx] = true;
+                        bQ[bt++] = nIdx;
+                    }
+                }
+                if (cx > 0) PushRim(cur - 1);
+                if (cx + 1 < w) PushRim(cur + 1);
+                if (cy > 0) PushRim(cur - w);
+                if (cy + 1 < h) PushRim(cur + w);
+            }
+        }
+
         // 4) Foreground Color Estimation (multi-pass boundary color decontamination):
-        // Identify clean interior foreground donors (high matte alpha & eroded 3px from outer silhouette)
-        // and propagate true interior colors cleanly across EVERY opaque/semi-transparent rim pixel.
+        // Donors are clean solid interior pixels strictly outside the rim band.
         bool[] cleanDonor = new bool[count];
         int donorCount = 0;
         for (int i = 0; i < count; i++)
         {
-            if (finalAlpha[i] == 255 && alpha[i] >= 0.96f && (!srcHasAlphaFmt || srcAlpha[i] >= 245))
+            bool alphaOk = hasExistingCutoutAlpha ? (srcAlpha[i] >= 245) : (alpha[i] >= 0.96f);
+            if (finalAlpha[i] == 255 && !nearBoundary[i] && alphaOk)
             {
                 cleanDonor[i] = true;
                 donorCount++;
             }
         }
+        // Fallback for very thin objects (< 8px thick): relax donor check to any solid pixel outside immediate 1px rim
+        if (donorCount < 16)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (finalAlpha[i] == 255 && alpha[i] >= 0.90f && (!srcHasAlphaFmt || srcAlpha[i] >= 220))
+                {
+                    cleanDonor[i] = true;
+                    donorCount++;
+                }
+            }
+        }
 
-        if (donorCount > 64 && w >= 7 && h >= 7)
+        if (donorCount > 64 && w >= 7 && h >= 7 && !hasExistingCutoutAlpha)
         {
             bool[] eroded = new bool[count];
             for (int pass = 0; pass < 3; pass++)
@@ -3550,7 +3640,7 @@ public static class ModelEngine
                         }
 
                         float rVal, gVal, bVal;
-                        if (cleanDonor[idx] || !known[idx])
+                        if (!nearBoundary[idx] || cleanDonor[idx] || !known[idx])
                         {
                             rVal = rArr[idx];
                             gVal = gArr[idx];
@@ -3581,14 +3671,13 @@ public static class ModelEngine
                                 {
                                     float pBgDist = MathF.Sqrt((pr - bgR) * (pr - bgR) + (pg - bgG) * (pg - bgG) + (pb - bgB) * (pb - bgB));
                                     float pFgDist = MathF.Sqrt((pr - nr) * (pr - nr) + (pg - ng) * (pg - ng) + (pb - nb) * (pb - nb));
-                                    // If rim pixel is pulled toward background color, replace it cleanly with reconstructed FG
                                     float pullRatio = pFgDist / MathF.Max(1f, pFgDist + pBgDist);
                                     if (pullRatio > 0.35f)
                                         wBgPull = Math.Clamp((pullRatio - 0.35f) / 0.30f, 0f, 1f);
                                 }
                             }
 
-                            // Also catch dark/black halo darkening even when source had pre-existing transparent background
+                            // Catch dark/black halo darkening on the rim
                             float pLuma = 0.299f * pr + 0.587f * pg + 0.114f * pb;
                             float nLuma = 0.299f * nr + 0.587f * ng + 0.114f * nb;
                             float wDarkFringe = (nLuma > 45f && pLuma < nLuma * 0.62f)
@@ -3596,7 +3685,9 @@ public static class ModelEngine
                                 : 0f;
 
                             float blend = MathF.Max(MathF.Max(wAlpha, wBgPull), MathF.Max(wDarkFringe, MathF.Max(wChroma, wBlue)));
-                            if (srcHasAlphaFmt && srcAlpha[idx] < 245)
+                            if (srcHasAlphaFmt && srcAlpha[idx] < 220)
+                                blend = 1.0f; // Completely replace low-alpha debris rim (kills neon green/blue/cyan specks)
+                            else if (srcHasAlphaFmt && srcAlpha[idx] < 245)
                                 blend = MathF.Max(blend, 0.90f);
 
                             rVal = pr * (1f - blend) + nr * blend;

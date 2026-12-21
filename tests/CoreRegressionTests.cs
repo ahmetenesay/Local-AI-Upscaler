@@ -1370,4 +1370,63 @@ public class CoreRegressionTests
         Assert.Equal(255, outBmp.GetPixel(16, 16).A); // Teal frame opaque
         Assert.Equal(0, outBmp.GetPixel(32, 32).A);   // Enclosed black chain window cleanly cut out
     }
+
+    [Fact]
+    public void Matting_TransparentSprite_ProtectsInterior_RemovesNeonDebris_And_NoCenterPatch()
+    {
+        const int size = 96;
+        using var src = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        float[] matte = new float[size * size];
+
+        // Transparent exterior (0,0,0,A=0) + solid ring [16..80] + enclosed transparent hole [34..62]
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                bool inBody = x >= 16 && x <= 80 && y >= 16 && y <= 80;
+                bool inHole = x >= 34 && x <= 62 && y >= 34 && y <= 62;
+                if (inBody && !inHole)
+                {
+                    // Solid dark-gray cushion/object interior (test center-patch protection)
+                    src.SetPixel(x, y, Color.FromArgb(255, 82, 83, 86));
+                    // Simulate BiRefNet hallucinating alpha=0.10 right inside a solid opaque interior region
+                    bool fakeHolePatch = x >= 22 && x <= 30 && y >= 42 && y <= 54;
+                    matte[y * size + x] = fakeHolePatch ? 0.10f : 1.0f;
+                }
+                else
+                {
+                    src.SetPixel(x, y, Color.FromArgb(0, 0, 0, 0));
+                    matte[y * size + x] = 0.0f;
+                }
+            }
+        }
+
+        // Add neon green low-alpha garbage speck (A=12, R=0, G=255, B=0) right on inner rim (34, 48)
+        src.SetPixel(34, 48, Color.FromArgb(12, 0, 255, 0));
+        matte[48 * size + 34] = 0.90f;
+
+        // Add semi-transparent cyan fringe (A=120, R=0, G=255, B=255) on outer rim (16, 48)
+        src.SetPixel(16, 48, Color.FromArgb(120, 0, 255, 255));
+        matte[48 * size + 16] = 0.90f;
+
+        using var outBmp = ModelEngine.ApplyMattingWithForegroundEstimation(src, matte, size, size, alphaCutoutMode: 2, bleedThresholdPercent: 30);
+
+        // 1) Enclosed A=0 hole MUST stay transparent (never resurrected to black A=255)
+        Assert.Equal(0, outBmp.GetPixel(48, 48).A);
+
+        // 2) Neon green A=12 debris speck MUST be eliminated (A=0)
+        Assert.Equal(0, outBmp.GetPixel(34, 48).A);
+
+        // 3) Semi-transparent cyan rim MUST be 100% decontaminated toward interior gray (82,83,86)
+        var rim = outBmp.GetPixel(16, 48);
+        Assert.Equal(255, rim.A);
+        Assert.True(Math.Abs(rim.G - 83) <= 15 && Math.Abs(rim.B - 86) <= 15, $"Cyan rim leaked: {rim}");
+
+        // 4) Solid A=255 interior where BiRefNet hallucinated alpha=0.10 MUST stay 100% opaque AND exact original RGB
+        var interior = outBmp.GetPixel(26, 48);
+        Assert.Equal(255, interior.A);
+        Assert.Equal(82, interior.R);
+        Assert.Equal(83, interior.G);
+        Assert.Equal(86, interior.B);
+    }
 }

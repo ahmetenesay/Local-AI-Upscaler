@@ -984,20 +984,60 @@ public sealed class OnnxDirectMlUpscaler : IDisposable
         int modelW = _modelSpec.FixedWidth ?? 1024;
         int modelH = _modelSpec.FixedHeight ?? 1024;
 
-        // Resize source to model input size and composite transparent regions onto neutral gray (128,128,128)
-        using var resized = new Bitmap(modelW, modelH, PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(resized))
+        // Resize source to model input size and composite transparent regions onto neutral gray (128,128,128).
+        // Zero out near-invisible alpha debris (A < 24) first so unpremultiply neon specks don't bias BiRefNet.
+        Bitmap cleanInput = source;
+        bool disposeCleanInput = false;
+        if (Image.IsAlphaPixelFormat(source.PixelFormat))
         {
-            g.Clear(Color.FromArgb(255, 128, 128, 128));
-            HalloweenTheme.ConfigureHighQualityGraphics(g, highQualitySampling: true);
-            using var wrapAttr = new ImageAttributes();
-            wrapAttr.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
-            g.DrawImage(
-                source,
-                new Rectangle(0, 0, modelW, modelH),
-                0, 0, source.Width, source.Height,
-                GraphicsUnit.Pixel,
-                wrapAttr);
+            var copy = source.Clone(new Rectangle(0, 0, source.Width, source.Height), PixelFormat.Format32bppArgb);
+            var cData = copy.LockBits(new Rectangle(0, 0, copy.Width, copy.Height), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            try
+            {
+                unsafe
+                {
+                    byte* ptr = (byte*)cData.Scan0;
+                    for (int y = 0; y < copy.Height; y++)
+                    {
+                        byte* row = ptr + y * cData.Stride;
+                        for (int x = 0; x < copy.Width; x++)
+                        {
+                            if (row[x * 4 + 3] < 24)
+                            {
+                                row[x * 4] = 0;
+                                row[x * 4 + 1] = 0;
+                                row[x * 4 + 2] = 0;
+                                row[x * 4 + 3] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            finally { copy.UnlockBits(cData); }
+            cleanInput = copy;
+            disposeCleanInput = true;
+        }
+
+        using var resized = new Bitmap(modelW, modelH, PixelFormat.Format32bppArgb);
+        try
+        {
+            using (var g = Graphics.FromImage(resized))
+            {
+                g.Clear(Color.FromArgb(255, 128, 128, 128));
+                HalloweenTheme.ConfigureHighQualityGraphics(g, highQualitySampling: true);
+                using var wrapAttr = new ImageAttributes();
+                wrapAttr.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
+                g.DrawImage(
+                    cleanInput,
+                    new Rectangle(0, 0, modelW, modelH),
+                    0, 0, cleanInput.Width, cleanInput.Height,
+                    GraphicsUnit.Pixel,
+                    wrapAttr);
+            }
+        }
+        finally
+        {
+            if (disposeCleanInput) cleanInput.Dispose();
         }
 
         const float meanR = 0.485f, meanG = 0.456f, meanB = 0.406f;
