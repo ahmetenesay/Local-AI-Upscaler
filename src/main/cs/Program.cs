@@ -176,6 +176,44 @@ static class Program
         }
 
         try { Console.OutputEncoding = System.Text.Encoding.UTF8; } catch { }
+
+        // First-run / self-healing asset check: if ONNX models or runtime binaries are missing,
+        // open the Halloween console instead of the main window and install directly into the app folder (via UAC if needed).
+        if (!string.Equals(Environment.GetEnvironmentVariable("LAIU_SKIP_AUTO_DOWNLOAD"), "1", StringComparison.Ordinal))
+        {
+            var (hasModels, hasBinaries) = CliRunner.CheckInstalledAssets();
+            if (!hasModels || !hasBinaries)
+            {
+                bool canWriteAppDir = CliRunner.CanWriteDirectory(AppContext.BaseDirectory);
+                string? exePath = Environment.ProcessPath;
+                if (!canWriteAppDir && !string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                {
+                    try
+                    {
+                        var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exePath, "download-models --elevated")
+                        {
+                            UseShellExecute = true,
+                            Verb = "runas"
+                        });
+                        proc?.WaitForExit();
+                    }
+                    catch
+                    {
+                        // User declined UAC — fall back to %LOCALAPPDATA% download in console
+                        CliRunner.AttachParentConsoleIfNeeded();
+                        Loc.Initialize();
+                        CliRunner.RunAsync(new[] { "download-models" }).GetAwaiter().GetResult();
+                    }
+                }
+                else
+                {
+                    CliRunner.AttachParentConsoleIfNeeded();
+                    Loc.Initialize();
+                    CliRunner.RunAsync(new[] { "download-models" }).GetAwaiter().GetResult();
+                }
+            }
+        }
+
         RegisterNvidiaNativePaths();
 
         // Initialize logger — verbose logs in Debug mode

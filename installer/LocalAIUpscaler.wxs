@@ -8,7 +8,8 @@
            InstallerVersion="500"
            Compressed="yes">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="low" />
 
     <Icon Id="AppIcon.ico" SourceFile="..\localaiupscaler.ico" />
@@ -38,8 +39,8 @@
     </Feature>
 
     <Feature Id="StartMenuFeature"
-             Title="Start Menu Shortcuts"
-             Description="Creates Start Menu shortcuts for Local AI Upscaler and Download AI Models (HuggingFace)."
+             Title="Start Menu Shortcut"
+             Description="Creates a Start Menu shortcut for Local AI Upscaler."
              Level="1">
       <ComponentRef Id="StartMenuShortcuts" />
     </Feature>
@@ -50,23 +51,6 @@
              Level="1">
       <ComponentRef Id="DesktopShortcutComponent" />
     </Feature>
-
-    <Feature Id="DownloadAssetsFeature"
-             Title="Download AI Models &amp; Runtimes (HuggingFace)"
-             Description="Automatically downloads ONNX models and laiu_binaries.tar.zst runtime DLLs from HuggingFace (chiretallyn/Local-AI-Upscaler-Models) after installation."
-             Level="1" />
-
-    <CustomAction Id="LaunchModelDownloader"
-                  Directory="INSTALLFOLDER"
-                  ExeCommand="&quot;[INSTALLFOLDER]LocalAIUpscaler.exe&quot; download-models"
-                  Execute="immediate"
-                  Return="asyncNoWait" />
-
-    <InstallExecuteSequence>
-      <Custom Action="LaunchModelDownloader"
-              After="InstallFinalize"
-              Condition="&amp;DownloadAssetsFeature=3 AND NOT REMOVE~=&quot;ALL&quot;" />
-    </InstallExecuteSequence>
 
     <ComponentGroup Id="PublishedFiles" Directory="INSTALLFOLDER">
       <Files Include="$(var.PublishDir)\**" />
@@ -94,14 +78,6 @@
                 Name="Local AI Upscaler"
                 Description="Local AI Image, Video &amp; Audio Upscaler"
                 Target="[INSTALLFOLDER]LocalAIUpscaler.exe"
-                WorkingDirectory="INSTALLFOLDER"
-                Icon="AppIcon.ico" />
-      <Shortcut Id="DownloadModelsShortcut"
-                Directory="ApplicationProgramsFolder"
-                Name="Download AI Models (HuggingFace)"
-                Description="Download ONNX models from HuggingFace (chiretallyn/Local-AI-Upscaler-Models)"
-                Target="[INSTALLFOLDER]LocalAIUpscaler.exe"
-                Arguments="download-models"
                 WorkingDirectory="INSTALLFOLDER"
                 Icon="AppIcon.ico" />
       <RemoveFolder Id="CleanStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />

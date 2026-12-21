@@ -466,20 +466,38 @@ public static class CliRunner
         string tmpPath,
         string? expectedSha256,
         int bufferSize,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? progressLabel = null,
+        long expectedSize = 0)
     {
         using var sha256 = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
         using var resp = await http.GetAsync(url, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, ct);
         resp.EnsureSuccessStatusCode();
+        long total = resp.Content.Headers.ContentLength ?? expectedSize;
         await using var src = await resp.Content.ReadAsStreamAsync(ct);
         await using var dst = File.Create(tmpPath);
         byte[] buf = new byte[bufferSize];
+        long done = 0;
+        long lastReportTick = 0;
         int read;
         while ((read = await src.ReadAsync(buf, ct)) > 0)
         {
             sha256.AppendData(buf, 0, read);
             await dst.WriteAsync(buf.AsMemory(0, read), ct);
+            done += read;
+            if (!string.IsNullOrEmpty(progressLabel) && total > 0)
+            {
+                long now = Environment.TickCount64;
+                if (now - lastReportTick >= 200 || done == total)
+                {
+                    lastReportTick = now;
+                    double pct = Math.Clamp(done * 100.0 / total, 0.0, 100.0);
+                    CliUi.WriteProgressLine($"{progressLabel}", pct);
+                }
+            }
         }
+        if (!string.IsNullOrEmpty(progressLabel) && total > 0)
+            Console.WriteLine();
 
         if (!string.IsNullOrWhiteSpace(expectedSha256))
         {
@@ -490,6 +508,44 @@ public static class CliRunner
                 try { File.Delete(tmpPath); } catch { }
                 throw new InvalidOperationException($"SHA-256 bütünlük doğrulaması başarısız! Beklenen={expectedSha256}, Alınan={actual}");
             }
+        }
+    }
+
+    public static (bool HasModels, bool HasBinaries) CheckInstalledAssets()
+    {
+        string userRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LocalAIUpscaler");
+        string[] modelDirs =
+        {
+            Path.Combine(AppContext.BaseDirectory, "models-onnx"),
+            Path.Combine(userRoot, "models-onnx"),
+            Path.Combine(Environment.CurrentDirectory, "src", "main", "models-onnx"),
+            Path.Combine(Environment.CurrentDirectory, "models-onnx")
+        };
+        bool hasModels = modelDirs.Any(d => Directory.Exists(d) && Directory.EnumerateFiles(d, "*.onnx", SearchOption.TopDirectoryOnly).Any());
+
+        string[] binDirs =
+        {
+            Path.Combine(AppContext.BaseDirectory, "binaries"),
+            Path.Combine(userRoot, "binaries"),
+            Path.Combine(Environment.CurrentDirectory, "src", "main", "binaries")
+        };
+        bool hasBinaries = binDirs.Any(d => Directory.Exists(d) && File.Exists(Path.Combine(d, "avcodec-61.dll")));
+        return (hasModels, hasBinaries);
+    }
+
+    public static bool CanWriteDirectory(string dir)
+    {
+        try
+        {
+            Directory.CreateDirectory(dir);
+            string probe = Path.Combine(dir, $".laiu_write_probe_{Environment.ProcessId}.tmp");
+            File.WriteAllText(probe, "ok");
+            File.Delete(probe);
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -516,7 +572,10 @@ public static class CliRunner
 
         try
         {
-            await DownloadFileVerifiedAsync(http, url, tmpArchive, archiveSha256, 131072, ct);
+            await DownloadFileVerifiedAsync(
+                http, url, tmpArchive, archiveSha256, 131072, ct,
+                progressLabel: quiet ? null : "Binaries.zst",
+                expectedSize: archiveSize);
 
             if (!quiet) Console.WriteLine($"[Binaries] Zstandard (.tar.zst) arşivi ayıklanıyor -> {targetBinDir}");
 
@@ -574,8 +633,18 @@ public static class CliRunner
 
     private static async Task<int> RunDownloadModelsAsync(string[] args, bool quiet, CancellationToken ct)
     {
-        string targetDir = ResolveWritableStorageDir(Path.Combine(AppContext.BaseDirectory, "models-onnx"), "models-onnx", quiet);
-        string binDir = ResolveWritableStorageDir(Path.Combine(AppContext.BaseDirectory, "binaries"), "binaries", quiet);
+        bool requireProgramFiles = HasFlag(args, "--program-files", "--elevated");
+        string preferredModelsDir = Path.Combine(AppContext.BaseDirectory, "models-onnx");
+        string preferredBinDir = Path.Combine(AppContext.BaseDirectory, "binaries");
+        string targetDir = requireProgramFiles
+            ? preferredModelsDir
+            : ResolveWritableStorageDir(preferredModelsDir, "models-onnx", quiet);
+        string binDir = requireProgramFiles
+            ? preferredBinDir
+            : ResolveWritableStorageDir(preferredBinDir, "binaries", quiet);
+        Directory.CreateDirectory(targetDir);
+        Directory.CreateDirectory(binDir);
+        bool forceBinaries = HasFlag(args, "--force-binaries");
         string repo = GetOption(args, "--repo") ?? HfModelsRepo;
         if (!string.Equals(repo, HfModelsRepo, StringComparison.OrdinalIgnoreCase) && !HasFlag(args, "--allow-untrusted-repo"))
         {
@@ -613,10 +682,16 @@ public static class CliRunner
             }
         }
 
-        if (!skipBinaries && binariesArchive.HasValue && string.IsNullOrWhiteSpace(filter))
+        bool binariesPresent = File.Exists(Path.Combine(binDir, "avcodec-61.dll"))
+            || File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LocalAIUpscaler", "binaries", "avcodec-61.dll"));
+        if (!skipBinaries && binariesArchive.HasValue && string.IsNullOrWhiteSpace(filter) && (forceBinaries || !binariesPresent))
         {
             await DownloadAndExtractBinariesArchiveAsync(
                 http, repo, binariesArchive.Value.Path, binariesArchive.Value.Size, binariesArchive.Value.Sha256, binDir, filter: null, quiet, ct);
+        }
+        else if (!skipBinaries && binariesPresent && !quiet && string.IsNullOrWhiteSpace(filter))
+        {
+            Console.WriteLine($"[Binaries] ✓ Runtime DLL'leri zaten mevcut ({binDir}).");
         }
 
         if (onnxFiles.Count == 0)
@@ -643,7 +718,10 @@ public static class CliRunner
             if (!quiet) Console.WriteLine($"[{i + 1}/{onnxFiles.Count}] İndiriliyor: {fileName} ({size / 1024.0 / 1024.0:F1} MB)...");
 
             string tmpPath = destPath + ".downloading";
-            await DownloadFileVerifiedAsync(http, url, tmpPath, sha256, 81920, ct);
+            await DownloadFileVerifiedAsync(
+                http, url, tmpPath, sha256, 81920, ct,
+                progressLabel: quiet ? null : $"Model {i + 1}/{onnxFiles.Count}",
+                expectedSize: size);
             if (File.Exists(destPath)) File.Delete(destPath);
             File.Move(tmpPath, destPath);
             downloaded++;
