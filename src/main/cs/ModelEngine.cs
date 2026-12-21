@@ -3473,10 +3473,6 @@ public static class ModelEngine
                         if (touchesOpaque)
                             bQ[bt++] = idx;
                     }
-                    else if (srcHasAlphaFmt && srcAlpha[idx] < 245)
-                    {
-                        nearBoundary[idx] = true;
-                    }
                 }
             }
             const short maxRimRadius = 4;
@@ -3503,12 +3499,14 @@ public static class ModelEngine
         }
 
         // 4) Foreground Color Estimation (multi-pass boundary color decontamination):
-        // Donors are clean solid interior pixels strictly outside the rim band.
+        // Donors are clean interior pixels strictly outside the 4px rim band.
+        // Note: intentional semi-transparent interiors (e.g. srcAlpha 128..244 on translucent items/linings)
+        // are valid foreground donors for their own adjacent rim and must NEVER be overwritten by distant colors.
         bool[] cleanDonor = new bool[count];
         int donorCount = 0;
         for (int i = 0; i < count; i++)
         {
-            bool alphaOk = hasExistingCutoutAlpha ? (srcAlpha[i] >= 245) : (alpha[i] >= 0.96f);
+            bool alphaOk = hasExistingCutoutAlpha ? (srcAlpha[i] >= 128) : (alpha[i] >= 0.96f);
             if (finalAlpha[i] == 255 && !nearBoundary[i] && alphaOk)
             {
                 cleanDonor[i] = true;
@@ -3685,10 +3683,10 @@ public static class ModelEngine
                                 : 0f;
 
                             float blend = MathF.Max(MathF.Max(wAlpha, wBgPull), MathF.Max(wDarkFringe, MathF.Max(wChroma, wBlue)));
-                            if (srcHasAlphaFmt && srcAlpha[idx] < 220)
-                                blend = 1.0f; // Completely replace low-alpha debris rim (kills neon green/blue/cyan specks)
-                            else if (srcHasAlphaFmt && srcAlpha[idx] < 245)
-                                blend = MathF.Max(blend, 0.90f);
+                            if (srcHasAlphaFmt && srcAlpha[idx] < 140)
+                                blend = 1.0f; // Completely replace low-alpha debris on the <=4px rim (kills neon cyan/green/blue specks)
+                            else if (srcHasAlphaFmt && srcAlpha[idx] < 200)
+                                blend = MathF.Max(blend, 0.50f);
 
                             rVal = pr * (1f - blend) + nr * blend;
                             gVal = pg * (1f - blend) + ng * blend;

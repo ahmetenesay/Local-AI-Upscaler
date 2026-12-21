@@ -1429,4 +1429,54 @@ public class CoreRegressionTests
         Assert.Equal(83, interior.G);
         Assert.Equal(86, interior.B);
     }
+
+    [Fact]
+    public void Matting_SemiTransparentInterior_PreservesExactInteriorRgb()
+    {
+        const int size = 96;
+        using var src = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        float[] matte = new float[size * size];
+
+        // Transparent exterior + body [12..84]:
+        // Left half of body is opaque purple (A=255, 110, 60, 140)
+        // Right half of body is intentionally semi-transparent gray-purple lining (A=180, 125, 120, 138)
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                bool inBody = x >= 12 && x <= 84 && y >= 12 && y <= 84;
+                if (!inBody)
+                {
+                    src.SetPixel(x, y, Color.FromArgb(0, 0, 0, 0));
+                    matte[y * size + x] = 0.0f;
+                }
+                else if (x < 44)
+                {
+                    src.SetPixel(x, y, Color.FromArgb(255, 110, 60, 140));
+                    matte[y * size + x] = 1.0f;
+                }
+                else
+                {
+                    src.SetPixel(x, y, Color.FromArgb(180, 125, 120, 138));
+                    matte[y * size + x] = 0.98f;
+                }
+            }
+        }
+
+        using var outBmp = ModelEngine.ApplyMattingWithForegroundEstimation(src, matte, size, size, alphaCutoutMode: 2, bleedThresholdPercent: 30);
+
+        // Interior semi-transparent lining pixels (>4px away from transparent edge) MUST retain exact original RGB
+        // and MUST NOT be overwritten by octagonal diffusion waves from the opaque left half.
+        var liningPx = outBmp.GetPixel(60, 48);
+        Assert.Equal(255, liningPx.A);
+        Assert.Equal(125, liningPx.R);
+        Assert.Equal(120, liningPx.G);
+        Assert.Equal(138, liningPx.B);
+
+        var seamPx = outBmp.GetPixel(46, 48);
+        Assert.Equal(255, seamPx.A);
+        Assert.Equal(125, seamPx.R);
+        Assert.Equal(120, seamPx.G);
+        Assert.Equal(138, seamPx.B);
+    }
 }
