@@ -1,0 +1,36 @@
+# Created with YamlCreate / Local AI Upscaler release tooling
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+
+PackageIdentifier: ahmetenesay.LocalAIUpscaler
+PackageVersion: 1.2.0
+PackageLocale: en-US
+Publisher: ahmetenesay
+PublisherUrl: https://github.com/ahmetenesay
+PublisherSupportUrl: https://github.com/ahmetenesay/Local-AI-Upscaler/issues
+Author: ahmetenesay
+PackageName: Local AI Upscaler
+PackageUrl: https://ahmetenesay.github.io/Local-AI-Upscaler/
+License: MIT
+LicenseUrl: https://github.com/ahmetenesay/Local-AI-Upscaler/blob/main/LICENSE.txt
+ShortDescription: 100% local AI image upscaler, 10-bit video upscaler/interpolator, and 48-192 kHz audio restorer with GUI and CLI.
+Description: >-
+  Local AI Upscaler (LAIU) is a native Windows desktop and CLI engine powered by ONNX Runtime
+  with hardware acceleration via TensorRT, CUDA, OpenVINO, ROCm, and Qualcomm QNN. It supports
+  AI image super-resolution with BiRefNet alpha matting, 10-bit video upscaling and RIFE frame
+  interpolation, and 48 kHz AI bandwidth extension with 28-bit libsoxr resampling up to 192 kHz.
+Moniker: laiu
+Tags:
+- ai
+- audio
+- cli
+- cuda
+- ffmpeg
+- image
+- onnx
+- openvino
+- tensorrt
+- upscaler
+- video
+ReleaseNotesUrl: https://github.com/ahmetenesay/Local-AI-Upscaler/releases/tag/v1.2.0
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

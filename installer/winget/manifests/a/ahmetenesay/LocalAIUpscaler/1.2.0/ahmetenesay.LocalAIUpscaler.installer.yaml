@@ -1,0 +1,41 @@
+# Created with YamlCreate / Local AI Upscaler release tooling
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+
+PackageIdentifier: ahmetenesay.LocalAIUpscaler
+PackageVersion: 1.2.0
+Platform:
+- Windows.Desktop
+MinimumOSVersion: 10.0.19041.0
+InstallerType: wix
+Scope: machine
+InstallModes:
+- interactive
+- silent
+- silentWithProgress
+UpgradeBehavior: install
+Commands:
+- LAIU
+ReleaseDate: 2026-12-14
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/ahmetenesay/Local-AI-Upscaler/releases/download/v1.2.0/LocalAIUpscaler-1.2.0-win-x64-lite.msi
+  InstallerSha256: 0244F08B968A2F4E8D6B9E6B2379C7C18B62039B237610053EAC5ABE205ABCF6
+  ProductCode: '{9192428A-E182-406F-8DB7-5CA649165F4B}'
+  AppsAndFeaturesEntries:
+  - DisplayName: Local AI Upscaler
+    Publisher: Local AI Upscaler
+    DisplayVersion: 1.2.0.0
+    ProductCode: '{9192428A-E182-406F-8DB7-5CA649165F4B}'
+    UpgradeCode: '{E9F4A1C2-7B3D-4E8A-9C10-2D5F8A7B6C01}'
+- Architecture: arm64
+  InstallerUrl: https://github.com/ahmetenesay/Local-AI-Upscaler/releases/download/v1.2.0/LocalAIUpscaler-1.2.0-win-arm64-lite.msi
+  InstallerSha256: 036B174AACCFC5A65FE7FC955C56508AD8D2A4A28DBB994AAA13031B3E858659
+  ProductCode: '{50CD6D87-D162-45AB-9058-97D1CE7C7C47}'
+  AppsAndFeaturesEntries:
+  - DisplayName: Local AI Upscaler
+    Publisher: Local AI Upscaler
+    DisplayVersion: 1.2.0.0
+    ProductCode: '{50CD6D87-D162-45AB-9058-97D1CE7C7C47}'
+    UpgradeCode: '{E9F4A1C2-7B3D-4E8A-9C10-2D5F8A7B6C01}'
+ManifestType: installer
+ManifestVersion: 1.10.0

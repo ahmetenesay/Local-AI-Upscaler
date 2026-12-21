@@ -1,0 +1,35 @@
+# Created with YamlCreate / Local AI Upscaler release tooling
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.10.0.schema.json
+
+PackageIdentifier: ahmetenesay.LocalAIUpscaler
+PackageVersion: 1.2.0
+PackageLocale: tr-TR
+Publisher: ahmetenesay
+PublisherUrl: https://github.com/ahmetenesay
+PublisherSupportUrl: https://github.com/ahmetenesay/Local-AI-Upscaler/issues
+Author: ahmetenesay
+PackageName: Local AI Upscaler
+PackageUrl: https://ahmetenesay.github.io/Local-AI-Upscaler/
+License: MIT
+LicenseUrl: https://github.com/ahmetenesay/Local-AI-Upscaler/blob/main/LICENSE.txt
+ShortDescription: "%100 yerel yapay zeka görsel büyütücü, 10-bit video büyütücü/kare üretici ve 48-192 kHz ses iyileştirici (GUI + CLI)."
+Description: >-
+  Local AI Upscaler (LAIU), TensorRT, CUDA, OpenVINO, ROCm ve Qualcomm QNN donanım hızlandırmalı
+  ONNX Runtime tabanlı yerel bir Windows masaüstü ve CLI motorudur. BiRefNet alfa temizlemeli
+  görsel büyütme, 10-bit video büyütme / RIFE kare enterpolasyonu ve libsoxr 28-bit yeniden
+  örneklemeli 48-192 kHz ses bant genişletme özelliklerini tek çatı altında sunar.
+Tags:
+- ai
+- audio
+- cli
+- cuda
+- ffmpeg
+- image
+- onnx
+- openvino
+- tensorrt
+- upscaler
+- video
+ReleaseNotesUrl: https://github.com/ahmetenesay/Local-AI-Upscaler/releases/tag/v1.2.0
+ManifestType: locale
+ManifestVersion: 1.10.0
