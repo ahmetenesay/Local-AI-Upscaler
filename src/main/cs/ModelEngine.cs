@@ -51,7 +51,9 @@ public static class ModelCatalog
         "decoder_2.onnx",
         "spec_head.onnx",
         "bigvgan.onnx",
-        "feature_extractor.onnx"
+        "feature_extractor.onnx",
+        "vae_decoder.onnx",
+        "vae_feature_extract.onnx"
     };
 
     public static bool IsHiddenCompanionModel(string filePath)
@@ -114,8 +116,14 @@ public static class ModelCatalog
             return new ModelItem("Backbone + SpecHead • Kompleks Spektrum Sentezi", fullPath, "Audio Synthesis", "🎵 Bant Genişliği & 48 kHz Frekans Sentezi", "48 kHz",
                 "Mel özniteliklerinden Real+Imag kompleks faz/genlik üreterek iSTFT ile 48 kHz ses oluşturur.", "Backbone+Spec", "⚖️ Dengeli");
         if (exactName == "model.onnx")
-            return new ModelItem("Waveform Audio SR • Doğrudan Dalga Restorasyonu", fullPath, "Audio Restoration", "🎙️ Ses Restorasyonu & Yeniden Sentez", "48 kHz",
-                "Ham dalga formu üzerinde çalışan ultra hafif uçtan uca ses yenileme ve restorasyon ağı.", "WaveSR", "⚡ Hafif");
+            return new ModelItem("FlashSR 48 kHz • Tek Adımlı Müzik & Genel Ses SR", fullPath, "Audio Synthesis", "🎵 Bant Genişliği & 48 kHz Frekans Sentezi", "48 kHz",
+                "16→48 kHz ultra hızlı tek adımlı nöral ses büyütme ağı (müzik, efekt ve konuşma).", "FlashSR", "⚡ 1-Adım SR");
+        if (exactName == "universr_audio.onnx")
+            return new ModelItem("UniverSR 48 kHz • Müzik & Genel Ses (Flow-Matching)", fullPath, "Audio Synthesis", "🎵 Bant Genişliği & 48 kHz Frekans Sentezi", "48 kHz",
+                "Vokoder gerektirmeden kompleks STFT alanında çalışan müzik, efekt ve konuşma büyütme modeli (ICASSP 2026).", "UniverSR", "💎 Müzik + Genel");
+        if (exactName == "ddpm.onnx")
+            return new ModelItem("AudioSR 48 kHz • Latent Diffusion (Müzik & Genel)", fullPath, "Audio Synthesis", "🎵 Bant Genişliği & 48 kHz Frekans Sentezi", "48 kHz",
+                "50 adımlı DDIM Latent Diffusion + VAE + HiFiGAN vokoder ile müzik ve genel sesleri 48 kHz stüdyo kalitesine çıkarır.", "AudioSR", "👑 Diffusion HQ");
         if (lower.StartsWith("hush-v"))
         {
             string ver = exactName.Replace("hush-", "").Replace(".onnx", "").ToUpperInvariant();

@@ -1098,7 +1098,7 @@ public sealed class MainForm : Form
 
         var foundModels = searchDirs
             .Where(Directory.Exists)
-            .SelectMany(d => Directory.GetFiles(d, "*.onnx", SearchOption.TopDirectoryOnly))
+            .SelectMany(d => Directory.GetFiles(d, "*.onnx", SearchOption.AllDirectories))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .GroupBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase)
             .Select(g => g.First())

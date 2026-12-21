@@ -712,18 +712,34 @@ public static unsafe class AudioProcessor
 
             InferenceSession? primarySession = null;
             InferenceSession? companionSession = null;
+            InferenceSession? vaeFeatSession = null;
+            InferenceSession? vaeDecSession = null;
+            InferenceSession? vocoderSession = null;
             string activeBackend;
 
             float[][] RunChannels(string chosenBackend, out string usedBackend)
             {
                 primarySession?.Dispose();
                 companionSession?.Dispose();
+                vaeFeatSession?.Dispose();
+                vaeDecSession?.Dispose();
+                vocoderSession?.Dispose();
+                vaeFeatSession = null;
+                vaeDecSession = null;
+                vocoderSession = null;
+
                 primarySession = LoadAudioSession(modelPath, device, chosenBackend, out usedBackend);
                 companionSession = TryLoadCompanionAudioSession(modelFile, modelDir, device, chosenBackend);
+                if (modelFile == "ddpm.onnx")
+                {
+                    vaeFeatSession = LoadAudioSession(Path.Combine(modelDir, "vae_feature_extract.onnx"), device, chosenBackend, out _);
+                    vaeDecSession = LoadAudioSession(Path.Combine(modelDir, "vae_decoder.onnx"), device, chosenBackend, out _);
+                    vocoderSession = LoadAudioSession(Path.Combine(modelDir, "vocoder.onnx"), device, chosenBackend, out _);
+                }
 
                 AppLogger.Info("Ses AI boru hattı başlatıldı: {0}{1} [{2}] ({3} kanal, {4} -> 48000 Hz -> {5} Hz)",
                     Path.GetFileName(modelPath),
-                    companionSession != null ? " + Eksekütör/Vokoder" : string.Empty,
+                    (companionSession != null || vaeDecSession != null) ? " + Eksekütör/Vokoder" : string.Empty,
                     usedBackend, working48k.Length, rawDecoded.SampleRate, settings.TargetSampleRate);
 
                 string backendTag = usedBackend;
@@ -742,15 +758,25 @@ public static unsafe class AudioProcessor
                         progress?.Report((chBasePct + localFrac * chSpanPct, $"🎵 {chLabel} ({(int)(localFrac * 100)}%) • [{backendTag}]"));
                     });
 
-                    out48k[c] = ProcessSingleChannel48k(
-                        working48k[c],
-                        aiSampleRate,
-                        modelFile,
-                        primarySession,
-                        companionSession,
-                        settings,
-                        chProgress,
-                        cancellationToken);
+                    out48k[c] = modelFile == "ddpm.onnx"
+                        ? RunAudioSrDiffusion48k(
+                            working48k[c],
+                            modelDir,
+                            primarySession,
+                            vaeFeatSession!,
+                            vaeDecSession!,
+                            vocoderSession!,
+                            chProgress,
+                            cancellationToken)
+                        : ProcessSingleChannel48k(
+                            working48k[c],
+                            aiSampleRate,
+                            modelFile,
+                            primarySession,
+                            companionSession,
+                            settings,
+                            chProgress,
+                            cancellationToken);
 
                     // Preserve original baseband & patch synthesized upper harmonics (BWE) or guard full-band restoration against screeching
                     StabilizeChannelOutput(working48k[c], out48k[c], aiSampleRate, modelFile, settings.HighFreqBlend);
@@ -776,6 +802,9 @@ public static unsafe class AudioProcessor
             {
                 primarySession?.Dispose();
                 companionSession?.Dispose();
+                vaeFeatSession?.Dispose();
+                vaeDecSession?.Dispose();
+                vocoderSession?.Dispose();
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -980,7 +1009,10 @@ public static unsafe class AudioProcessor
         if (modelFile == "flowfield.onnx" && companion != null)
             return RunFlowFieldBigVgan(input48k, sr, primary, companion, progress, ct);
 
-        return RunWaveformModel(input48k, primary, progress, ct);
+        if (modelFile == "universr_audio.onnx")
+            return RunUniverSr48k(input48k, primary, progress, ct);
+
+        return RunFlashSr16kTo48k(input48k, primary, progress, ct);
     }
 
     private static float[] RunApBwe48k(float[] input48k, InferenceSession session, IProgress<double> progress, CancellationToken ct)
@@ -1621,14 +1653,15 @@ public static unsafe class AudioProcessor
         return result;
     }
 
-    private static float[] RunWaveformModel(float[] input48k, InferenceSession session, IProgress<double> progress, CancellationToken ct)
+    private static float[] RunFlashSr16kTo48k(float[] input48k, InferenceSession session, IProgress<double> progress, CancellationToken ct)
     {
-        // audio_values [-1, -1] -> reconstruction [-1, -1]
+        // FlashSR (model.onnx): audio_values [1, N_16k] -> reconstruction [1, 3*N_16k] (16 kHz -> 48 kHz)
         string inName = session.InputMetadata.Keys.First();
-        const int chunkLen = 48000 * 4;
-        const int overlap = 2048;
-        int step = chunkLen - overlap;
-        int totalChunks = Math.Max(1, (int)Math.Ceiling(input48k.Length / (double)step));
+        float[] input16k = AudioDsp.ResampleMono(input48k, 48000, 16000);
+        const int chunkLen16k = 16000 * 4;
+        const int overlap16k = 1024;
+        int step16k = chunkLen16k - overlap16k;
+        int totalChunks = Math.Max(1, (int)Math.Ceiling(input16k.Length / (double)step16k));
 
         float[] outAcc = new float[input48k.Length];
         float[] weightAcc = new float[input48k.Length];
@@ -1636,22 +1669,25 @@ public static unsafe class AudioProcessor
         for (int ci = 0; ci < totalChunks; ci++)
         {
             ct.ThrowIfCancellationRequested();
-            int start = ci * step;
-            int len = Math.Min(chunkLen, input48k.Length - start);
-            var ten = new DenseTensor<float>(new[] { 1, len });
-            input48k.AsSpan(start, len).CopyTo(ten.Buffer.Span);
+            int start16k = ci * step16k;
+            int len16k = Math.Min(chunkLen16k, input16k.Length - start16k);
+            var ten = new DenseTensor<float>(new[] { 1, len16k });
+            input16k.AsSpan(start16k, len16k).CopyTo(ten.Buffer.Span);
 
             using var res = session.Run(new[] { NamedOnnxValue.CreateFromTensor(inName, ten) });
             var outDense = ToDense(res.First().AsTensor<float>());
             var outSpan = outDense.Buffer.Span;
-            int valid = Math.Min(len, outSpan.Length);
+
+            int start48k = start16k * 3;
+            int overlap48k = overlap16k * 3;
+            int valid = Math.Min(outSpan.Length, Math.Max(0, input48k.Length - start48k));
 
             for (int i = 0; i < valid; i++)
             {
-                float w = totalChunks == 1 ? 1f : (i < overlap ? (i + 1f) / overlap : 1f);
-                float val = float.IsFinite(outSpan[i]) ? outSpan[i] : input48k[start + i];
-                outAcc[start + i] += val * w;
-                weightAcc[start + i] += w;
+                float w = totalChunks == 1 ? 1f : (i < overlap48k ? (i + 1f) / overlap48k : 1f);
+                float val = float.IsFinite(outSpan[i]) ? outSpan[i] : input48k[start48k + i];
+                outAcc[start48k + i] += val * w;
+                weightAcc[start48k + i] += w;
             }
 
             progress.Report((ci + 1.0) / totalChunks);
@@ -1663,6 +1699,378 @@ public static unsafe class AudioProcessor
         return outAcc;
     }
 
+    private static float[] RunUniverSr48k(float[] input48k, InferenceSession session, IProgress<double> progress, CancellationToken ct)
+    {
+        // UniverSR (universr_audio.onnx): complex STFT Flow Matching (n_fft=1024, hop=512, hann, center=true)
+        // Inputs: x [1, 2, 432, T], t [1], y [1, 2, 256, T] -> v [1, 2, 432, T] (T must be multiple of 16)
+        const int nFft = 1024;
+        const int hop = 512;
+        const int bins = 513;
+        const int lrBins = 256;
+        const int hrStartBin = 80; // 512 - 432
+        const int hrBins = 432;
+        const float alpha = 0.2f;
+        const float compEps = 1e-4f;
+        const int odeSteps = 4;
+
+        var stft = AudioDsp.ComputeStft(input48k, nFft, hop, centerPad: true);
+        int origFrames = stft.NumFrames;
+        if (origFrames <= 0) return (float[])input48k.Clone();
+
+        int paddedFrames = ((origFrames + 15) / 16) * 16;
+        // Build amplitude-compressed LR spectrum y [1, 2, 256, paddedFrames]
+        float[] yBuf = new float[2 * lrBins * paddedFrames];
+        int lrPlane = lrBins * paddedFrames;
+        for (int f = 0; f < paddedFrames; f++)
+        {
+            int srcF = f < origFrames ? f : origFrames - 1;
+            int row = srcF * bins;
+            for (int b = 0; b < lrBins; b++)
+            {
+                float re = stft.Real[row + b] + compEps;
+                float im = stft.Imag[row + b];
+                float mag = MathF.Sqrt(re * re + im * im);
+                float cMag = MathF.Pow(MathF.Max(mag, 1e-12f), alpha);
+                float scale = mag > 1e-12f ? (cMag / mag) : 0f;
+                int dst = b * paddedFrames + f;
+                yBuf[dst] = re * scale;
+                yBuf[lrPlane + dst] = im * scale;
+            }
+        }
+
+        int hrPlane = hrBins * paddedFrames;
+        int hrTotal = 2 * hrPlane;
+        float[] xState = new float[hrTotal];
+        // Deterministic Box-Muller Gaussian noise x0 ~ N(0, 1)
+        var rng = new Random(42);
+        for (int i = 0; i + 1 < hrTotal; i += 2)
+        {
+            double u1 = Math.Max(1e-7, rng.NextDouble());
+            double u2 = rng.NextDouble();
+            double r = Math.Sqrt(-2.0 * Math.Log(u1));
+            double theta = 2.0 * Math.PI * u2;
+            xState[i] = (float)(r * Math.Cos(theta));
+            xState[i + 1] = (float)(r * Math.Sin(theta));
+        }
+
+        var yTen = new DenseTensor<float>(yBuf, new[] { 1, 2, lrBins, paddedFrames });
+        float dt = 1.0f / odeSteps;
+        float[] k1 = new float[hrTotal];
+        float[] xMid = new float[hrTotal];
+
+        for (int step = 0; step < odeSteps; step++)
+        {
+            ct.ThrowIfCancellationRequested();
+            float t0 = step * dt;
+            var xTen0 = new DenseTensor<float>(xState, new[] { 1, 2, hrBins, paddedFrames });
+            var tTen0 = new DenseTensor<float>(new[] { t0 }, new[] { 1 });
+            using (var res0 = session.Run(new[]
+            {
+                NamedOnnxValue.CreateFromTensor("x", xTen0),
+                NamedOnnxValue.CreateFromTensor("t", tTen0),
+                NamedOnnxValue.CreateFromTensor("y", yTen)
+            }))
+            {
+                ToDense(res0.First().AsTensor<float>()).Buffer.Span.CopyTo(k1);
+            }
+
+            // Midpoint ODE step
+            for (int i = 0; i < hrTotal; i++)
+                xMid[i] = xState[i] + 0.5f * dt * k1[i];
+
+            var xTenM = new DenseTensor<float>(xMid, new[] { 1, 2, hrBins, paddedFrames });
+            var tTenM = new DenseTensor<float>(new[] { t0 + 0.5f * dt }, new[] { 1 });
+            using (var resM = session.Run(new[]
+            {
+                NamedOnnxValue.CreateFromTensor("x", xTenM),
+                NamedOnnxValue.CreateFromTensor("t", tTenM),
+                NamedOnnxValue.CreateFromTensor("y", yTen)
+            }))
+            {
+                var k2 = ToDense(resM.First().AsTensor<float>()).Buffer.Span;
+                for (int i = 0; i < hrTotal; i++)
+                    xState[i] += dt * k2[i];
+            }
+
+            progress.Report((step + 1.0) / odeSteps);
+        }
+
+        // Reassemble full STFT [origFrames * bins]: keep LR [0..255], use generated HR [256..511], zero Nyquist [512]
+        float[] outR = new float[origFrames * bins];
+        float[] outI = new float[origFrames * bins];
+        const float invAlpha = 1.0f / alpha; // 5.0
+        for (int f = 0; f < origFrames; f++)
+        {
+            int row = f * bins;
+            for (int b = 0; b < lrBins; b++)
+            {
+                outR[row + b] = stft.Real[row + b];
+                outI[row + b] = stft.Imag[row + b];
+            }
+            for (int b = lrBins; b < 512; b++)
+            {
+                int hrB = b - hrStartBin;
+                int src = hrB * paddedFrames + f;
+                float cr = xState[src];
+                float ci = xState[hrPlane + src];
+                float cMag = MathF.Sqrt(cr * cr + ci * ci);
+                if (cMag > 1e-7f)
+                {
+                    float mag = MathF.Pow(cMag, invAlpha);
+                    float s = mag / cMag;
+                    outR[row + b] = cr * s;
+                    outI[row + b] = ci * s;
+                }
+            }
+        }
+
+        return AudioDsp.ComputeIstft(outR, outI, origFrames, nFft, hop, input48k.Length, centerPad: true);
+    }
+
+    private static float[] RunAudioSrDiffusion48k(
+        float[] input48k,
+        string modelDir,
+        InferenceSession ddpm,
+        InferenceSession vaeFeat,
+        InferenceSession vaeDec,
+        InferenceSession vocoder,
+        IProgress<double> progress,
+        CancellationToken ct)
+    {
+        // AudioSR (port-audiosr-onnx): 5.12s (245760 samples) windows -> mel [1,1,512,256] -> latent [1,16,64,32]
+        const int winSamples = 245760;
+        const int overlapSamples = 24576; // 0.512s Hann crossfade
+        const int stepSamples = winSamples - overlapSamples;
+        const int melFrames = 512;
+        const int nMels = 256;
+        const int latentT = 64;
+        const int latentF = 32;
+        const int latentCh = 16;
+        const int latentSize = latentCh * latentT * latentF; // 32768
+        const float scaleFactor = 0.33424014f;
+        const float cfgScale = 3.5f;
+        const float uncondVal = -11.4981f;
+        const int ddimSteps = 25;
+
+        float[] alphasCumprod = LoadNpyFloatArray(Path.Combine(modelDir, "alphas_cumprod.npy"));
+        float[] melBasis = LoadNpyFloatArray(Path.Combine(modelDir, "mel_basis.npy")); // [256, 1025]
+        float[] hann2048 = AudioDsp.CreatePeriodicHannWindow(2048);
+
+        int totalChunks = Math.Max(1, (int)Math.Ceiling(Math.Max(1, input48k.Length - overlapSamples) / (double)stepSamples));
+        float[] outAcc = new float[input48k.Length];
+        float[] weightAcc = new float[input48k.Length];
+
+        var rng = new Random(42);
+        void FillGaussian(float[] dst)
+        {
+            for (int i = 0; i + 1 < dst.Length; i += 2)
+            {
+                double u1 = Math.Max(1e-7, rng.NextDouble());
+                double u2 = rng.NextDouble();
+                double r = Math.Sqrt(-2.0 * Math.Log(u1));
+                double th = 2.0 * Math.PI * u2;
+                dst[i] = (float)(r * Math.Cos(th));
+                dst[i + 1] = (float)(r * Math.Sin(th));
+            }
+            if (dst.Length % 2 == 1) dst[^1] = 0f;
+        }
+
+        // Uniform+1 DDIM schedule over [0..999]
+        int[] timesteps = new int[ddimSteps];
+        for (int s = 0; s < ddimSteps; s++)
+            timesteps[s] = Math.Clamp((int)Math.Floor(s * (1000.0 / ddimSteps)) + 1, 1, alphasCumprod.Length - 1);
+
+        float[] chunkBuf = new float[winSamples];
+        float[] featNoise = new float[latentSize];
+        float[] z = new float[latentSize];
+        float[] condLatent = new float[latentSize];
+        float[] ddpmIn = new float[2 * 2 * latentSize]; // batch=2 [cond, uncond], 32 channels
+
+        for (int ci = 0; ci < totalChunks; ci++)
+        {
+            ct.ThrowIfCancellationRequested();
+            int start = ci * stepSamples;
+            int copyLen = Math.Min(winSamples, Math.Max(0, input48k.Length - start));
+            Array.Clear(chunkBuf, 0, winSamples);
+            if (copyLen > 0)
+                Array.Copy(input48k, start, chunkBuf, 0, copyLen);
+
+            float peak = 0f;
+            for (int i = 0; i < copyLen; i++)
+                if (MathF.Abs(chunkBuf[i]) > peak) peak = MathF.Abs(chunkBuf[i]);
+            float normScale = peak > 1e-5f ? (0.9f / peak) : 1.0f;
+            if (peak > 1e-5f)
+                for (int i = 0; i < winSamples; i++) chunkBuf[i] *= normScale;
+
+            float[] mel = ComputeAudioSrLogMel(chunkBuf, melBasis, hann2048);
+            FillGaussian(featNoise);
+
+            var melTen = new DenseTensor<float>(mel, new[] { 1, 1, melFrames, nMels });
+            var fNoiseTen = new DenseTensor<float>(featNoise, new[] { 1, latentCh, latentT, latentF });
+            using (var fRes = vaeFeat.Run(new[]
+            {
+                NamedOnnxValue.CreateFromTensor("mel", melTen),
+                NamedOnnxValue.CreateFromTensor("noise", fNoiseTen)
+            }))
+            {
+                ToDense(fRes.First().AsTensor<float>()).Buffer.Span.CopyTo(condLatent);
+            }
+            for (int i = 0; i < latentSize; i++)
+                condLatent[i] *= scaleFactor;
+
+            FillGaussian(z);
+
+            for (int si = ddimSteps - 1; si >= 0; si--)
+            {
+                ct.ThrowIfCancellationRequested();
+                int tCur = timesteps[si];
+                int tPrev = si > 0 ? timesteps[si - 1] : 0;
+
+                // Batch=2: [0] = [z, condLatent], [1] = [z, uncondVal]
+                Array.Copy(z, 0, ddpmIn, 0, latentSize);
+                Array.Copy(condLatent, 0, ddpmIn, latentSize, latentSize);
+                Array.Copy(z, 0, ddpmIn, 2 * latentSize, latentSize);
+                Array.Fill(ddpmIn, uncondVal, 3 * latentSize, latentSize);
+
+                var xTen = new DenseTensor<float>(ddpmIn, new[] { 2, 32, latentT, latentF });
+                var tTen = new DenseTensor<long>(new long[] { tCur, tCur }, new[] { 2 });
+                using var dRes = ddpm.Run(new[]
+                {
+                    NamedOnnxValue.CreateFromTensor("x", xTen),
+                    NamedOnnxValue.CreateFromTensor("timesteps", tTen)
+                });
+                var vSpan = ToDense(dRes.First().AsTensor<float>()).Buffer.Span;
+
+                float alphaT = alphasCumprod[tCur];
+                float alphaPrev = si > 0 ? alphasCumprod[tPrev] : 1.0f;
+                float sqrtAlphaT = MathF.Sqrt(alphaT);
+                float sqrtOneMinusAlphaT = MathF.Sqrt(MathF.Max(0f, 1f - alphaT));
+                float sqrtAlphaPrev = MathF.Sqrt(alphaPrev);
+                float sqrtOneMinusAlphaPrev = MathF.Sqrt(MathF.Max(0f, 1f - alphaPrev));
+
+                for (int i = 0; i < latentSize; i++)
+                {
+                    float vCond = vSpan[i];
+                    float vUncond = vSpan[latentSize + i];
+                    float v = vUncond + cfgScale * (vCond - vUncond);
+                    float x0 = sqrtAlphaT * z[i] - sqrtOneMinusAlphaT * v;
+                    float eps = sqrtAlphaT * v + sqrtOneMinusAlphaT * z[i];
+                    z[i] = sqrtAlphaPrev * x0 + sqrtOneMinusAlphaPrev * eps;
+                }
+
+                double chunkFrac = (double)(ddimSteps - si) / ddimSteps;
+                progress.Report((ci + chunkFrac) / totalChunks);
+            }
+
+            // Decode latent -> mel [1,1,512,256] -> transpose [1,256,512] -> vocoder wav [1,1,245760]
+            float[] decMel = new float[melFrames * nMels];
+            using (var decRes = vaeDec.Run(new[] { NamedOnnxValue.CreateFromTensor("z", new DenseTensor<float>(z, new[] { 1, latentCh, latentT, latentF })) }))
+            {
+                ToDense(decRes.First().AsTensor<float>()).Buffer.Span.CopyTo(decMel);
+            }
+
+            float[] vocMel = new float[nMels * melFrames];
+            for (int f = 0; f < melFrames; f++)
+                for (int m = 0; m < nMels; m++)
+                    vocMel[m * melFrames + f] = decMel[f * nMels + m];
+
+            float[] wavOut = new float[winSamples];
+            using (var vocRes = vocoder.Run(new[] { NamedOnnxValue.CreateFromTensor("mel", new DenseTensor<float>(vocMel, new[] { 1, nMels, melFrames })) }))
+            {
+                var wSpan = ToDense(vocRes.First().AsTensor<float>()).Buffer.Span;
+                wSpan[..Math.Min(winSamples, wSpan.Length)].CopyTo(wavOut);
+            }
+
+            float invNorm = peak > 1e-5f ? (1.0f / normScale) : 1.0f;
+            int valid = Math.Min(winSamples, Math.Max(0, input48k.Length - start));
+            for (int i = 0; i < valid; i++)
+            {
+                float w = 1f;
+                if (ci > 0 && i < overlapSamples) w = i / (float)overlapSamples;
+                else if (ci + 1 < totalChunks && i >= winSamples - overlapSamples) w = (winSamples - 1 - i) / (float)overlapSamples;
+                float val = float.IsFinite(wavOut[i]) ? wavOut[i] * invNorm : input48k[start + i];
+                outAcc[start + i] += val * w;
+                weightAcc[start + i] += w;
+            }
+        }
+
+        for (int i = 0; i < outAcc.Length; i++)
+            outAcc[i] = weightAcc[i] > 1e-6f ? outAcc[i] / weightAcc[i] : input48k[i];
+
+        return outAcc;
+    }
+
+    private static float[] ComputeAudioSrLogMel(float[] chunk245760, float[] melBasis, float[] hann2048)
+    {
+        const int pad = 784;
+        const int nFft = 2048;
+        const int hop = 480;
+        const int bins = 1025;
+        const int nMels = 256;
+        const int frames = 512;
+        int n = chunk245760.Length;
+        float[] padded = new float[n + 2 * pad];
+        for (int i = 0; i < pad; i++)
+            padded[i] = chunk245760[Math.Min(n - 1, pad - i)];
+        Array.Copy(chunk245760, 0, padded, pad, n);
+        for (int i = 0; i < pad; i++)
+            padded[pad + n + i] = chunk245760[Math.Max(0, n - 2 - i)];
+
+        var stft = AudioDsp.ComputeStft(padded, nFft, hop, centerPad: false, customWindow: hann2048);
+        int useFrames = Math.Min(frames, stft.NumFrames);
+        float[] logMel = new float[frames * nMels];
+
+        Parallel.For(0, useFrames, CpuTopologyScheduler.EngineParallelOptions, f =>
+        {
+            int sRow = f * bins;
+            int mRow = f * nMels;
+            float[] mag = new float[bins];
+            for (int b = 0; b < bins; b++)
+            {
+                float re = stft.Real[sRow + b];
+                float im = stft.Imag[sRow + b];
+                mag[b] = MathF.Sqrt(re * re + im * im);
+            }
+            for (int m = 0; m < nMels; m++)
+            {
+                int bOff = m * bins;
+                double sum = 0.0;
+                for (int b = 0; b < bins; b++)
+                    sum += melBasis[bOff + b] * mag[b];
+                logMel[mRow + m] = MathF.Log(MathF.Max((float)sum, 1e-5f));
+            }
+        });
+
+        return logMel;
+    }
+
+    private static float[] LoadNpyFloatArray(string path)
+    {
+        using var fs = File.OpenRead(path);
+        using var br = new BinaryReader(fs);
+        byte[] magic = br.ReadBytes(6);
+        if (magic.Length < 6 || magic[0] != 0x93 || magic[1] != (byte)'N')
+            throw new InvalidDataException($"Geçersiz NPY dosyası: {path}");
+        byte major = br.ReadByte();
+        _ = br.ReadByte(); // minor
+        int headerLen = major >= 2 ? br.ReadInt32() : br.ReadUInt16();
+        string header = System.Text.Encoding.ASCII.GetString(br.ReadBytes(headerLen));
+        bool isF8 = header.Contains("'<f8'") || header.Contains("\"<f8\"");
+        long remainingBytes = fs.Length - fs.Position;
+        int elemSize = isF8 ? 8 : 4;
+        int count = (int)(remainingBytes / elemSize);
+        float[] result = new float[count];
+        if (isF8)
+        {
+            for (int i = 0; i < count; i++) result[i] = (float)br.ReadDouble();
+        }
+        else
+        {
+            for (int i = 0; i < count; i++) result[i] = br.ReadSingle();
+        }
+        return result;
+    }
+
     private static DenseTensor<float> ToDense(Tensor<float> tensor) =>
         tensor as DenseTensor<float> ?? tensor.ToDenseTensor();
 
@@ -1671,6 +2079,9 @@ public static unsafe class AudioProcessor
         || modelFileLower.StartsWith("mossformer2_sr")
         || modelFileLower == "flowfield.onnx"
         || modelFileLower == "backbone.onnx"
+        || modelFileLower == "model.onnx"
+        || modelFileLower == "universr_audio.onnx"
+        || modelFileLower == "ddpm.onnx"
         || modelFileLower.StartsWith("feature_extractor.int8");
 
     private static float? GetNominalModelCutoffHz(string modelFileLower)

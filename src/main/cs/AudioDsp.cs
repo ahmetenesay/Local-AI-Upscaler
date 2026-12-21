@@ -586,9 +586,10 @@ public static class AudioDsp
             return (float[])dry.Clone();
 
         float detectedCutoff = DetectSpectralCutoffHz(dry, sampleRate, 3500f, 18500f);
-        float cutoffHz = maxModelCutoffHz.HasValue
-            ? Math.Clamp(Math.Min(detectedCutoff, maxModelCutoffHz.Value), 3500f, sampleRate * 0.45f)
-            : Math.Clamp(detectedCutoff, 3500f, sampleRate * 0.45f);
+        // Preserve ALL real existing harmonics up to detectedCutoff (e.g. 16.5 kHz on clean MP3/AAC music)
+        // instead of overwriting real cymbals with speech-trained BWE hiss above 12 kHz.
+        float cutoffHz = Math.Clamp(detectedCutoff, 3500f, sampleRate * 0.45f);
+        _ = maxModelCutoffHz;
 
         const int nFft = 2048;
         const int hop = 512;
@@ -673,7 +674,8 @@ public static class AudioDsp
                 wi *= boundaryGain;
                 float wMag = MathF.Sqrt(wr * wr + wi * wi);
                 float freqFrac = Math.Clamp((freq - transLoHz) / Math.Max(500f, nyquist - transLoHz), 0f, 1f);
-                float physicalCeiling = dryAnchorRef * (1.25f * MathF.Pow(1f - 0.72f * freqFrac, 1.25f) + 0.05f);
+                // Realistic musical HF roll-off ceiling (-22 dB to -29 dB toward Nyquist) to prevent speech-BWE fizz
+                float physicalCeiling = dryAnchorRef * (0.65f * MathF.Pow(1f - freqFrac, 2.0f) + 0.035f);
                 if (wMag > physicalCeiling && wMag > 1e-7f)
                 {
                     float clampScale = physicalCeiling / wMag;
