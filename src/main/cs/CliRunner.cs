@@ -658,7 +658,7 @@ public static class CliRunner
         http.DefaultRequestHeaders.UserAgent.ParseAdd("LocalAIUpscaler/1.2.0");
 
         if (!quiet) Console.WriteLine($"[HuggingFace] {repo} listesi alınıyor...");
-        string apiUrl = $"https://huggingface.co/api/models/{repo}/tree/main";
+        string apiUrl = $"https://huggingface.co/api/models/{repo}/tree/main?recursive=true";
         string json = await http.GetStringAsync(apiUrl, ct);
         using var doc = System.Text.Json.JsonDocument.Parse(json);
 
@@ -666,6 +666,8 @@ public static class CliRunner
         (string Path, long Size, string? Sha256)? binariesArchive = null;
         foreach (var item in doc.RootElement.EnumerateArray())
         {
+            if (item.TryGetProperty("type", out var typeEl) && !string.Equals(typeEl.GetString(), "file", StringComparison.OrdinalIgnoreCase))
+                continue;
             if (item.TryGetProperty("path", out var pEl))
             {
                 string p = pEl.GetString() ?? "";
@@ -676,7 +678,11 @@ public static class CliRunner
                     binariesArchive = (p, sz, sha);
                     continue;
                 }
-                if (!p.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase)) continue;
+                bool isModelAsset = p.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase)
+                    || p.EndsWith(".onnx.data", StringComparison.OrdinalIgnoreCase)
+                    || (p.StartsWith("audiosr/", StringComparison.OrdinalIgnoreCase)
+                        && (p.EndsWith(".npy", StringComparison.OrdinalIgnoreCase) || p.EndsWith("manifest.json", StringComparison.OrdinalIgnoreCase)));
+                if (!isModelAsset) continue;
                 if (!string.IsNullOrWhiteSpace(filter) && !p.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
                 onnxFiles.Add((p, sz, sha));
             }
@@ -705,8 +711,10 @@ public static class CliRunner
         {
             ct.ThrowIfCancellationRequested();
             var (relPath, size, sha256) = onnxFiles[i];
-            string fileName = Path.GetFileName(relPath);
-            string destPath = Path.Combine(targetDir, fileName);
+            string normalizedRel = relPath.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+            string destPath = Path.Combine(targetDir, normalizedRel);
+            string? destParent = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(destParent)) Directory.CreateDirectory(destParent);
 
             if (File.Exists(destPath) && (size <= 0 || new FileInfo(destPath).Length == size))
             {
@@ -715,7 +723,7 @@ public static class CliRunner
             }
 
             string url = $"https://huggingface.co/{repo}/resolve/main/{Uri.EscapeDataString(relPath).Replace("%2F", "/")}";
-            if (!quiet) Console.WriteLine($"[{i + 1}/{onnxFiles.Count}] İndiriliyor: {fileName} ({size / 1024.0 / 1024.0:F1} MB)...");
+            if (!quiet) Console.WriteLine($"[{i + 1}/{onnxFiles.Count}] İndiriliyor: {relPath} ({size / 1024.0 / 1024.0:F1} MB)...");
 
             string tmpPath = destPath + ".downloading";
             await DownloadFileVerifiedAsync(
