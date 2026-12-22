@@ -19,23 +19,23 @@ ReleaseDate: 2026-12-14
 Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/ahmetenesay/Local-AI-Upscaler/releases/download/v1.2.0/LocalAIUpscaler-1.2.0-win-x64-lite.msi
-  InstallerSha256: F511DA31AFE88D11B56E356ED08613FF57763A912744D41A276DE1BC55BA8290
-  ProductCode: '{F052D379-02E5-4E21-AA4D-E1DD1ED04FF8}'
+  InstallerSha256: 320C229D57C55154883043437C2AB96922DABDAA9AD7C59F4DCBE67D0E4CD505
+  ProductCode: '{15EA12BE-F309-47D9-A5D4-654CBB126CB7}'
   AppsAndFeaturesEntries:
   - DisplayName: Local AI Upscaler
     Publisher: Local AI Upscaler
     DisplayVersion: 1.2.0.0
-    ProductCode: '{F052D379-02E5-4E21-AA4D-E1DD1ED04FF8}'
+    ProductCode: '{15EA12BE-F309-47D9-A5D4-654CBB126CB7}'
     UpgradeCode: '{E9F4A1C2-7B3D-4E8A-9C10-2D5F8A7B6C01}'
 - Architecture: arm64
   InstallerUrl: https://github.com/ahmetenesay/Local-AI-Upscaler/releases/download/v1.2.0/LocalAIUpscaler-1.2.0-win-arm64-lite.msi
-  InstallerSha256: 228130B8FA21EB8A89ADB283A7F432434B22C7FED5B44AE12D228795F8F0BAA2
-  ProductCode: '{727EE9F5-01EA-41CF-801E-6C54ADDBA900}'
+  InstallerSha256: 027C83B30E8EB08D166E3206BCDD8E11E36D241EC47FBFBEFC249E7EB259CD6A
+  ProductCode: '{9A3A08AC-4E84-4850-8CFE-DEC09D1C3701}'
   AppsAndFeaturesEntries:
   - DisplayName: Local AI Upscaler
     Publisher: Local AI Upscaler
     DisplayVersion: 1.2.0.0
-    ProductCode: '{727EE9F5-01EA-41CF-801E-6C54ADDBA900}'
+    ProductCode: '{9A3A08AC-4E84-4850-8CFE-DEC09D1C3701}'
     UpgradeCode: '{E9F4A1C2-7B3D-4E8A-9C10-2D5F8A7B6C01}'
 ManifestType: installer
 ManifestVersion: 1.10.0
